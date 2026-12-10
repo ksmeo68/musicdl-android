@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>musicdl 找歌</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="top">
+      <a class="brand" href="./"><span class="mark" aria-hidden="true">♪</span><span>musicdl <b>找歌</b></span></a>
+      <button type="button" class="outline" id="folder">打开下载文件夹</button>
+    </header>
+
+    <section class="search-panel" aria-label="搜索歌曲">
+      <h1>搜索歌曲</h1>
+      <form id="search-form">
+        <label class="visually-hidden" for="query">歌名、歌手或版本</label>
+        <input type="search" id="query" placeholder="歌名、歌手或版本" required maxlength="200" autocomplete="off">
+        <button class="primary" id="search-button" type="submit">搜索</button>
+      </form>
+      <fieldset class="sources">
+        <legend class="visually-hidden">搜索来源</legend>
+        <label><input type="checkbox" name="source" value="kugou" checked>酷狗音乐</label>
+        <label><input type="checkbox" name="source" value="bili" checked>哔哩哔哩</label>
+        <label><input type="checkbox" name="source" value="kuwo">酷我音乐</label>
+      </fieldset>
+      <details id="source-picker" class="source-picker">
+        <summary id="source-summary">更多来源</summary>
+        <label class="visually-hidden" for="source-filter">查找来源</label>
+        <input id="source-filter" type="search" placeholder="输入平台名筛选" autocomplete="off">
+        <p id="source-list-status" class="source-list-status" role="status"></p>
+        <div id="extra-sources" class="sources extra-sources"></div>
+      </details>
+    </section>
+
+    <main class="layout">
+      <section class="results" aria-labelledby="results-heading">
+        <div class="section-heading">
+          <h2 id="results-heading">搜索结果</h2>
+          <span class="count" id="count"></span>
+        </div>
+        <p class="notice" id="search-status" role="status">输入歌名开始搜索。加上歌手或「DJ 版」可以缩小范围。</p>
+        <ul id="source-errors" class="source-errors" hidden></ul>
+        <div class="table-wrap" id="table-wrap" hidden>
+          <table>
+            <thead><tr><th scope="col">曲目</th><th scope="col">来源</th><th scope="col" class="duration">时长</th><th scope="col" class="action"><span class="visually-hidden">试听</span></th></tr></thead>
+            <tbody id="tracks"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <aside id="player" class="player" aria-labelledby="player-heading">
+        <div class="player-header"><span aria-hidden="true" class="player-mark">♪</span><h2 id="player-heading">试听</h2></div>
+        <h3 id="selected-title">选一首歌试听</h3>
+        <p id="selected-meta" class="meta" hidden></p>
+        <audio id="audio" controls preload="metadata" aria-label="试听音频" hidden></audio>
+        <p id="player-status" class="player-status" role="status">点搜索结果旁的「试听」。</p>
+        <div class="player-actions" id="player-actions" hidden>
+          <button type="button" class="save" id="save" disabled>下载 MP3</button>
+          <a class="source-link" id="original" target="_blank" rel="noopener noreferrer" hidden>打开来源 ↗</a>
+        </div>
+      </aside>
+    </main>
+  </div>
+</body>
+</html>
+
+
