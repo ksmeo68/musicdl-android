@@ -213,7 +213,7 @@ final class MusicSources {
     }
 
     private static Media resolveBili(Track track) throws Exception {
-        Track part = track.cid > 0 ? track : biliTracks(track.id, track.part).get(0);
+        Track part = biliPart(track);
         String page = part.page();
         String base = "https://api.bilibili.com/x/player/";
         IOException failure = new IOException("B 站没有返回可播放的音轨。");
@@ -235,6 +235,26 @@ final class MusicSources {
         throw failure;
     }
 
+    static Track biliPart(Track track) throws Exception {
+        return track.cid > 0 ? track : biliTracks(track.id, track.part).get(0);
+    }
+
+    static Media resolveBiliVideo(Track part, boolean mobileWeb) throws Exception {
+        String query = "bvid=" + part.id + "&cid=" + part.cid + "&qn=16&fnval=1&fnver=0";
+        if (mobileWeb) query += "&platform=html5&high_quality=0";
+        JSONObject player = object(bili("https://api.bilibili.com/x/player/playurl?" + query, part.page()), "data");
+        JSONArray segments = player.optJSONArray("durl");
+        JSONObject video = segments != null && segments.length() == 1 ? segments.optJSONObject(0) : null;
+        if (video == null || !player.optString("format").startsWith("mp4"))
+            throw new IOException("B 站网页线路没有提供完整的视频音轨。");
+        List<String> urls = new ArrayList<>();
+        addUrl(urls, video.optString("url"));
+        addUrls(urls, video.opt("backup_url"));
+        addUrls(urls, video.opt("backupUrl"));
+        if (urls.isEmpty()) throw new IOException("B 站网页线路没有返回音轨地址。");
+        return biliMedia(urls, part.seconds);
+    }
+
     private static Media biliMedia(JSONObject player, Track part) {
         JSONObject dash = player.optJSONObject("dash");
         JSONArray audio = dash == null ? null : dash.optJSONArray("audio");
@@ -249,19 +269,24 @@ final class MusicSources {
         for (JSONObject stream : streams) {
             addUrl(urls, stream.optString("baseUrl"));
             addUrl(urls, stream.optString("base_url"));
+        }
+        for (JSONObject stream : streams) {
             addUrls(urls, stream.opt("backupUrl"));
             addUrls(urls, stream.opt("backup_url"));
         }
         if (urls.isEmpty()) return null;
-        Map<String,String> headers = headers(part.page());
+        int duration = dash.optInt("duration");
+        return biliMedia(urls, duration > 0 ? duration : part.seconds);
+    }
+
+    private static Media biliMedia(List<String> urls, int duration) {
+        Map<String,String> headers = headers(Source.BILI.referer);
         headers.put("User-Agent", BILI_UA);
         // Bilibili's CDN may reject a GET without a byte-range request.
         headers.put("Range", "bytes=0-");
         headers.put("Accept", "*/*");
         headers.put("Accept-Encoding", "identity");
-        int duration = dash.optInt("duration");
-        return new Media(Collections.unmodifiableList(urls), headers, "audio/mp4", ".m4a",
-            duration > 0 ? duration : part.seconds);
+        return new Media(Collections.unmodifiableList(urls), headers, "audio/mp4", ".m4a", duration);
     }
 
     static HttpURLConnection connect(String url, Map<String, String> headers) throws IOException {

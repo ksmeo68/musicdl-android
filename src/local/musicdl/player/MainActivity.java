@@ -558,9 +558,8 @@ public class MainActivity extends Activity {
         renderSearch();
         workers.execute(() -> {
             try {
-                MusicSources.Media media = MusicSources.resolve(track);
                 if (request != previewRequest) return;
-                PreviewAudio audio = PreviewAudio.load(media, getCacheDir(), () -> request != previewRequest);
+                PreviewAudio audio = PreviewAudio.load(track, getCacheDir(), () -> request != previewRequest);
                 main.post(() -> {
                     if (dead || request != previewRequest) { audio.release(); return; }
                     if (!visible || service == null) {
@@ -603,7 +602,7 @@ public class MainActivity extends Activity {
             try {
                 String existing = existingDownload(key);
                 if (existing == null && audio == null)
-                    audio = PreviewAudio.load(MusicSources.resolve(track), getCacheDir(), () -> false);
+                    audio = PreviewAudio.load(track, getCacheDir(), () -> false);
                 String filename = existing == null ? "已下载 " + publish(audio.file, track, audio.media, key) : existing;
                 onMain(() -> {
                     saving.remove(key);

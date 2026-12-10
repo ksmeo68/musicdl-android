@@ -1,10 +1,15 @@
 package local.musicdl.player;
 
+import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaMuxer;
+import android.util.Log;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.nio.ByteBuffer;
 import java.util.function.BooleanSupplier;
 
 final class PreviewAudio {
@@ -26,14 +31,105 @@ final class PreviewAudio {
         if (--references == 0) file.delete();
     }
 
-    static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled) throws IOException {
+    static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled) throws Exception {
+        if (track.source != MusicSources.Source.BILI)
+            return load(MusicSources.resolve(track), directory, cancelled, false);
+
+        MusicSources.Track part = MusicSources.biliPart(track);
+        IOException directFailure;
+        try {
+            return load(MusicSources.resolve(part), directory, cancelled, false);
+        } catch (IOException error) {
+            directFailure = error;
+        }
+        checkCancelled(cancelled);
+        Log.i("MusicdlAudio", "Bilibili audio-only transfer failed; trying web video audio.");
+        IOException webFailure;
+        try {
+            return load(MusicSources.resolveBiliVideo(part, false), directory, cancelled, true);
+        } catch (IOException error) {
+            webFailure = error;
+        }
+        checkCancelled(cancelled);
+        try {
+            return load(MusicSources.resolveBiliVideo(part, true), directory, cancelled, true);
+        } catch (IOException error) {
+            checkCancelled(cancelled);
+            IOException failure = new IOException("B 站音频和网页播放线路都失败了。可点「来源」检查原视频。", error);
+            failure.addSuppressed(directFailure);
+            failure.addSuppressed(webFailure);
+            throw failure;
+        }
+    }
+
+    private static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled, boolean extractAudio)
+            throws IOException {
+        checkCancelled(cancelled);
         File file = File.createTempFile("musicdl-preview-", media.extension, directory);
+        File incoming = file;
         boolean retained = false;
         try {
-            AudioTransfer.fetch(media, file, cancelled, () -> validate(file, media));
+            if (extractAudio) incoming = File.createTempFile("musicdl-stream-", ".mp4", directory);
+            File transfer = incoming;
+            AudioTransfer.fetch(media, transfer, cancelled, () -> {
+                if (extractAudio) copyAacTrack(transfer, file, cancelled);
+                validate(file, media);
+            });
             retained = true;
             return new PreviewAudio(file, media);
-        } finally { if (!retained) file.delete(); }
+        } finally {
+            if (incoming != file) incoming.delete();
+            if (!retained) file.delete();
+        }
+    }
+
+    private static void copyAacTrack(File video, File audio, BooleanSupplier cancelled) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(video.getAbsolutePath());
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat format = extractor.getTrackFormat(i);
+                if (!"audio/mp4a-latm".equals(format.getString(MediaFormat.KEY_MIME))) continue;
+                extractor.selectTrack(i);
+                if (extractor.getSampleTime() >= 0) {
+                    writeAacSamples(extractor, format, audio, cancelled);
+                    return;
+                }
+                extractor.unselectTrack(i);
+            }
+            throw new IOException("B 站视频没有可保存的 AAC 音轨。");
+        } catch (RuntimeException error) {
+            throw new IOException("无法读取 B 站视频中的音轨。", error);
+        } finally { extractor.release(); }
+    }
+
+    private static void writeAacSamples(MediaExtractor extractor, MediaFormat format, File audio, BooleanSupplier cancelled)
+            throws IOException {
+        MediaMuxer muxer = new MediaMuxer(audio.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+        try {
+            int track = muxer.addTrack(format);
+            muxer.start();
+            ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            do {
+                checkCancelled(cancelled);
+                long size = extractor.getSampleSize();
+                if (size <= 0 || size > buffer.capacity()) throw new IOException("B 站音轨包含无法读取的音频帧。");
+                buffer.clear();
+                int written = extractor.readSampleData(buffer, 0);
+                if (written != size) throw new IOException("B 站音轨传输不完整。");
+                int flags = extractor.getSampleFlags();
+                if ((flags & MediaExtractor.SAMPLE_FLAG_ENCRYPTED) != 0)
+                    throw new IOException("这条音轨受保护，无法保存。");
+                info.set(0, written, extractor.getSampleTime(), flags & MediaExtractor.SAMPLE_FLAG_SYNC);
+                muxer.writeSampleData(track, buffer, info);
+            } while (extractor.advance());
+            muxer.stop();
+        } finally { muxer.release(); }
+    }
+
+    private static void checkCancelled(BooleanSupplier cancelled) throws InterruptedIOException {
+        if (cancelled.getAsBoolean()) throw new InterruptedIOException("已取消试听。");
     }
 
     private static void validate(File file, MusicSources.Media media) throws IOException {
