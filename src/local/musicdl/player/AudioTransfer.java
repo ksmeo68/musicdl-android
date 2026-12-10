@@ -8,8 +8,11 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class AudioTransfer {
+    private static final Pattern CONTENT_RANGE = Pattern.compile("bytes 0-([0-9]+)/([0-9]+)");
     interface Validation { void check() throws IOException; }
 
     static void fetch(MusicSources.Media media, File file, BooleanSupplier cancelled, Validation validation)
@@ -37,7 +40,12 @@ final class AudioTransfer {
         HttpURLConnection conn = MusicSources.connect(url, media.headers);
         try {
             int status = conn.getResponseCode();
-            if (status != 200) throw new IOException("音频服务器返回 HTTP " + status + "。");
+            if (status != HttpURLConnection.HTTP_OK && status != HttpURLConnection.HTTP_PARTIAL)
+                throw new IOException("音频服务器返回 HTTP " + status + "。");
+            String range = conn.getHeaderField("Content-Range");
+            long expectedBytes = conn.getContentLengthLong();
+            if (status == HttpURLConnection.HTTP_PARTIAL || range != null)
+                expectedBytes = completeRangeLength(range);
             String type = conn.getContentType();
             if (type != null && (type.startsWith("text/") || type.contains("json")))
                 throw new IOException("来源返回了网页，未提供音频。");
@@ -51,10 +59,21 @@ final class AudioTransfer {
                     written += count;
                 }
             }
-            long size = conn.getContentLengthLong();
-            if (written == 0 || (size > 0 && written != size))
+            if (written == 0 || (expectedBytes >= 0 && written != expectedBytes))
                 throw new IOException("音频没有传输完整。");
         } finally { conn.disconnect(); }
+    }
+
+    private static long completeRangeLength(String range) throws IOException {
+        Matcher match = CONTENT_RANGE.matcher(range == null ? "" : range);
+        if (match.matches()) {
+            try {
+                long end = Long.parseLong(match.group(1));
+                long total = Long.parseLong(match.group(2));
+                if (total > 0 && end == total - 1) return total;
+            } catch (NumberFormatException ignored) {}
+        }
+        throw new IOException("服务器只返回了部分音频，请重试或换一条结果。");
     }
 
     private static void check(BooleanSupplier cancelled, long deadline) throws InterruptedIOException {

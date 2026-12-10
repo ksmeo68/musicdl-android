@@ -3,11 +3,13 @@ package local.musicdl.player;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.RecoverableSecurityException;
 import android.content.ComponentName;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentSender;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -23,6 +25,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -41,11 +44,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -60,6 +68,8 @@ public class MainActivity extends Activity {
     private static final Uri AUDIO = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
     private static final String SAVED_FOLDER = "Music/musicdl/";
     private static final int PERMISSION = 15;
+    private static final int DELETE_MEDIA = 16;
+    private static final int DELETE_MEDIA_LEGACY = 17;
 
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService searchWorkers = Executors.newFixedThreadPool(5);
@@ -68,15 +78,22 @@ public class MainActivity extends Activity {
     private final List<MusicSources.Track> tracks = new ArrayList<>();
     private final List<String> failures = new ArrayList<>();
     private final Set<String> saving = new HashSet<>();
-    private List<PlaybackService.Item> localLibrary = new ArrayList<>();
+    private final Set<String> selectedLocal = new LinkedHashSet<>();
+    private final Set<String> deletedLocal = new HashSet<>();
+    private List<Uri> pendingDeletion = Collections.emptyList();
+    private int deletionIndex;
+    private List<PlaybackService.Item> allLocalTracks = new ArrayList<>();
+    private Map<String, List<PlaybackService.Item>> localFolders = new TreeMap<>();
     private PlaybackService service;
     private boolean bound;
     private boolean dead;
     private boolean visible;
     private boolean localPage;
-    private boolean onlyCar = true;
+    private String localFolder = "";
     private boolean userSeeking;
+    private boolean playerExpanded;
     private boolean loadingLibrary;
+    private boolean refreshLibraryAgain;
     private volatile int searchRequest;
     private final Set<String> extraEnabled = new HashSet<>();
     private List<DesktopSources.Option> extraSources = new ArrayList<>();
@@ -87,7 +104,7 @@ public class MainActivity extends Activity {
     private int searchesRemaining;
     private String query = "";
     private String searchHint = "搜歌名，也可以加上歌手或 DJ 版。";
-    private String localHint = "";
+    private String localError;
     private MusicSources.Track selected;
     private MusicSources.Track playable;
     private PreviewAudio preparedAudio;
@@ -98,13 +115,22 @@ public class MainActivity extends Activity {
     private TextView note;
     private TextView nowTitle;
     private TextView nowHint;
+    private TextView playerChevron;
+    private LinearLayout playerDetails;
     private Button searchTab;
     private Button localTab;
+    private Button folderChoice;
+    private Button allMusic;
+    private LinearLayout localActions;
+    private TextView selectionCount;
+    private Button deleteSelected;
+    private Button cancelSelection;
     private Button play;
     private Button speed;
     private Button previous;
     private Button next;
     private SeekBar seek;
+    private final EnumMap<PlaybackOrder.Mode, Button> modeButtons = new EnumMap<>(PlaybackOrder.Mode.class);
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder token) {
@@ -128,8 +154,10 @@ public class MainActivity extends Activity {
         for (DesktopSources.Option option : extraSources) available.add(option.id);
         extraEnabled.retainAll(available);
         desktopToken = choices.getString("desktop-token", "");
+        localFolder = getSharedPreferences("local-music", MODE_PRIVATE).getString("folder", "");
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
+        playerExpanded = state != null && state.getBoolean("player-expanded");
         build();
         readDesktopIntent(getIntent());
         if (Build.VERSION.SDK_INT >= 30) {
@@ -152,6 +180,11 @@ public class MainActivity extends Activity {
                 main.postDelayed(this, 300);
             }
         });
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("player-expanded", playerExpanded);
     }
 
     @Override protected void onStart() {
@@ -205,11 +238,29 @@ public class MainActivity extends Activity {
         LinearLayout player = column();
         player.setPadding(dp(12), dp(10), dp(12), dp(9));
         player.setBackground(round(NIGHT, 17));
+        LinearLayout header = row();
+        LinearLayout expand = row();
+        LinearLayout song = column();
         nowTitle = text("选择一首歌播放", 16, Color.WHITE, true);
-        nowTitle.setMaxLines(2);
+        nowTitle.setMaxLines(1);
+        nowTitle.setEllipsize(TextUtils.TruncateAt.END);
         nowHint = text("", 12, LIGHT, false);
-        player.addView(nowTitle);
-        player.addView(nowHint);
+        nowHint.setMaxLines(1);
+        nowHint.setEllipsize(TextUtils.TruncateAt.END);
+        song.addView(nowTitle);
+        song.addView(nowHint);
+        expand.addView(song, new LinearLayout.LayoutParams(0, -2, 1));
+        playerChevron = text("", 16, LIGHT, true);
+        playerChevron.setGravity(Gravity.CENTER);
+        expand.addView(playerChevron, new LinearLayout.LayoutParams(dp(32), dp(44)));
+        expand.setFocusable(true);
+        expand.setOnClickListener(view -> setPlayerExpanded(!playerExpanded));
+        header.addView(expand, new LinearLayout.LayoutParams(0, -2, 1));
+        play = button("播放", true, () -> { if (service != null) service.toggle(); });
+        header.addView(play);
+        player.addView(header);
+
+        playerDetails = column();
         seek = new SeekBar(this);
         seek.setEnabled(false);
         seek.setMax(0);
@@ -225,40 +276,76 @@ public class MainActivity extends Activity {
                 if (service != null) service.seek(bar.getProgress());
             }
         });
-        player.addView(seek, new LinearLayout.LayoutParams(-1, dp(30)));
+        playerDetails.addView(seek, new LinearLayout.LayoutParams(-1, dp(36)));
         LinearLayout controls = row();
         previous = button("上一首", true, () -> { if (service != null) service.next(false); });
-        play = button("播放", true, () -> { if (service != null) service.toggle(); });
         next = button("下一首", true, () -> { if (service != null) service.next(true); });
-        speed = button("1.0×", true, () -> speedDialog());
+        speed = button("倍速 1.00×", true, this::speedDialog);
         controls.addView(previous, weighted(1));
-        controls.addView(play, weighted(1));
         controls.addView(next, weighted(1));
         controls.addView(speed, weighted(1));
-        player.addView(controls);
+        playerDetails.addView(controls);
+        LinearLayout modes = row();
+        for (PlaybackOrder.Mode mode : PlaybackOrder.Mode.values()) {
+            Button choice = button(mode.label, false, () -> {
+                if (service != null) service.setMode(mode);
+                refreshPlayer();
+            });
+            choice.setSingleLine();
+            modeButtons.put(mode, choice);
+            modes.addView(choice, weighted(1));
+        }
+        LinearLayout.LayoutParams modesLayout = new LinearLayout.LayoutParams(-1, -2);
+        modesLayout.topMargin = dp(6);
+        playerDetails.addView(modes, modesLayout);
+        player.addView(playerDetails);
         root.addView(player, new LinearLayout.LayoutParams(-1, -2));
+        setPlayerExpanded(playerExpanded);
+        refreshPlayer();
         show(false);
     }
 
+    private void setPlayerExpanded(boolean expanded) {
+        playerExpanded = expanded;
+        if (!expanded) userSeeking = false;
+        playerDetails.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        playerChevron.setText(expanded ? "▼" : "▲");
+        playerChevron.setContentDescription(expanded ? "收起播放控制" : "展开播放控制");
+    }
+
     private void show(boolean local) {
+        if (!local) selectedLocal.clear();
         localPage = local;
         style(searchTab, !local);
         style(localTab, local);
         body.removeAllViews();
         if (local) {
             LinearLayout modes = row();
-            Button car = button("车载及下载", onlyCar, () -> { onlyCar = true; show(true); });
-            Button all = button("全部音乐", !onlyCar, () -> { onlyCar = false; show(true); });
-            modes.addView(car, weighted(1));
-            modes.addView(all, weighted(1));
+            folderChoice = button("选择文件夹", !localFolder.isEmpty(), this::chooseLocalFolder);
+            allMusic = button("全部音乐", localFolder.isEmpty(), () -> selectLocalFolder(""));
+            modes.addView(folderChoice, weighted(1));
+            modes.addView(allMusic, weighted(1));
             body.addView(modes);
+            localActions = row();
+            localActions.setVisibility(View.GONE);
+            selectionCount = text("", 13, INK, true);
+            localActions.addView(selectionCount, weighted(1));
+            cancelSelection = button("取消选择", false, () -> { selectedLocal.clear(); renderLocal(); });
+            deleteSelected = button("删除", true, this::deleteLocalSelection);
+            localActions.addView(cancelSelection);
+            LinearLayout.LayoutParams deleteLayout = new LinearLayout.LayoutParams(-2, -2);
+            deleteLayout.leftMargin = dp(5);
+            localActions.addView(deleteSelected, deleteLayout);
+            LinearLayout.LayoutParams selectionLayout = new LinearLayout.LayoutParams(-1, -2);
+            selectionLayout.topMargin = dp(6);
+            body.addView(localActions, selectionLayout);
             note = hint();
             body.addView(note);
             results = column();
             body.addView(results);
-            if (permitted()) loadLibrary();
+            if (permitted()) { renderLocal(); loadLibrary(); }
             else {
-                note.setText("允许读取音频后，就可以播放手机里的车载音乐和其他歌曲。");
+                note.setText("允许读取音频后，就可以选择手机上的音乐文件夹。");
                 results.addView(button("允许读取本地音乐", true, this::askPermission));
             }
         } else {
@@ -391,9 +478,7 @@ public class MainActivity extends Activity {
         int id = ++searchRequest;
         tracks.clear();
         failures.clear();
-        boolean isBiliLink = text.matches("(?i)^BV[0-9a-z]{10}$")
-            || text.matches("(?is).*https://(?:www\\.|m\\.)?bilibili\\.com/video/BV[0-9a-z]{10}.*")
-            || text.contains("https://b23.tv/");
+        boolean isBiliLink = MusicSources.isBiliReference(text);
         EnumSet<MusicSources.Source> local = isBiliLink
             ? EnumSet.of(MusicSources.Source.BILI) : EnumSet.copyOf(enabled);
         List<DesktopSources.Option> extras = new ArrayList<>();
@@ -454,7 +539,7 @@ public class MainActivity extends Activity {
             actions.addView(button(selected == item ? "重新试听" : "试听", true, () -> preview(item)));
             boolean pending = saving.contains(key(item));
             Button save = button(pending ? "下载中…" : "下载", false, () -> download(item));
-            save.setEnabled(item == playable && !pending);
+            save.setEnabled(!pending);
             save.setAlpha(save.isEnabled() ? 1f : .45f);
             actions.addView(save);
             if (!item.page().isEmpty()) actions.addView(button("来源", false, () -> openPage(item.page())));
@@ -507,15 +592,19 @@ public class MainActivity extends Activity {
     }
 
     private void download(MusicSources.Track track) {
-        if (track != playable || preparedAudio == null) return;
         String key = key(track);
         if (!saving.add(key)) return;
-        PreviewAudio audio = preparedAudio;
-        audio.retain();
+        PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected))
+            ? preparedAudio : null;
+        if (cached != null) cached.retain();
         renderSearch();
         workers.execute(() -> {
+            PreviewAudio audio = cached;
             try {
-                String filename = saveMedia(track, audio, key);
+                String existing = existingDownload(key);
+                if (existing == null && audio == null)
+                    audio = PreviewAudio.load(MusicSources.resolve(track), getCacheDir(), () -> false);
+                String filename = existing == null ? "已下载 " + publish(audio.file, track, audio.media, key) : existing;
                 onMain(() -> {
                     saving.remove(key);
                     toast(filename);
@@ -527,11 +616,11 @@ public class MainActivity extends Activity {
                     toast("下载失败 · " + message(error));
                     if (!localPage) renderSearch();
                 });
-            } finally { audio.release(); }
+            } finally { if (audio != null) audio.release(); }
         });
     }
 
-    private String saveMedia(MusicSources.Track track, PreviewAudio audio, String key) throws IOException {
+    private String existingDownload(String key) {
         android.content.SharedPreferences saved = getSharedPreferences("downloads", MODE_PRIVATE);
         String known = saved.getString(key, "");
         if (!known.isEmpty()) {
@@ -539,7 +628,7 @@ public class MainActivity extends Activity {
                 if (handle != null) return "这首歌已经下载。";
             } catch (IOException | SecurityException ignored) {}
         }
-        return "已下载 " + publish(audio.file, track, audio.media, key);
+        return null;
     }
 
     private String publish(File file, MusicSources.Track track, MusicSources.Media media, String key) throws IOException {
@@ -574,72 +663,251 @@ public class MainActivity extends Activity {
     }
 
     private void loadLibrary() {
-        if (loadingLibrary) return;
+        if (loadingLibrary) { refreshLibraryAgain = true; return; }
         loadingLibrary = true;
-        boolean carOnly = onlyCar;
-        note.setText("正在读取手机音乐…");
-        results.removeAllViews();
+        if (allLocalTracks.isEmpty()) note.setText("正在读取手机音乐…");
         workers.execute(() -> {
             List<PlaybackService.Item> items = new ArrayList<>();
+            Map<String, List<PlaybackService.Item>> folders = new TreeMap<>();
             String[] columns = {MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
-                MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.RELATIVE_PATH};
-            String where = carOnly ? MediaStore.Audio.Media.RELATIVE_PATH + " LIKE ? OR "
-                + MediaStore.Audio.Media.RELATIVE_PATH + " LIKE ?" : null;
-            String[] args = carOnly ? new String[]{"Music/车载音乐/%", SAVED_FOLDER + "%"} : null;
+                MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.RELATIVE_PATH, MediaStore.Audio.Media.VOLUME_NAME};
             String failure = null;
-            try (Cursor cursor = getContentResolver().query(AUDIO, columns, where, args, MediaStore.Audio.Media.DISPLAY_NAME + " COLLATE NOCASE")) {
+            try (Cursor cursor = getContentResolver().query(AUDIO, columns, null, null, MediaStore.Audio.Media.DISPLAY_NAME + " COLLATE NOCASE")) {
                 if (cursor != null) while (cursor.moveToNext()) {
                     Uri uri = ContentUris.withAppendedId(AUDIO, cursor.getLong(0));
                     String title = cursor.getString(1);
                     if (title == null) continue;
                     String artist = cursor.getString(2);
                     String folder = cursor.getString(3);
+                    String volume = cursor.getString(4);
                     String sub = artist == null || "<unknown>".equals(artist) ? (folder == null ? "" : folder) : artist;
-                    items.add(new PlaybackService.Item(uri.toString(), title.replaceFirst("\\.[A-Za-z0-9]{2,5}$", ""), sub));
+                    PlaybackService.Item item = new PlaybackService.Item(uri.toString(),
+                        title.replaceFirst("\\.[A-Za-z0-9]{2,5}$", ""), sub);
+                    items.add(item);
+                    String folderKey = (volume == null ? MediaStore.VOLUME_EXTERNAL_PRIMARY : volume) + "/"
+                        + (folder == null ? "" : folder);
+                    folders.computeIfAbsent(folderKey, unused -> new ArrayList<>()).add(item);
                 }
             } catch (RuntimeException error) { failure = message(error); }
             final String error = failure;
             onMain(() -> {
                 loadingLibrary = false;
-                if (!localPage) return;
-                if (carOnly != onlyCar) { loadLibrary(); return; }
-                localLibrary = items;
-                localHint = error == null ? (items.isEmpty() ? "这个范围内没有找到音乐。" : items.size() + " 首 · 点曲名播放")
-                    : "无法读取本地音乐 · " + error;
-                renderLocal();
+                localError = error;
+                allLocalTracks = items;
+                localFolders = folders;
+                if (refreshLibraryAgain) {
+                    refreshLibraryAgain = false;
+                    if (localPage) { loadLibrary(); return; }
+                }
+                if (localPage) renderLocal();
             });
         });
     }
 
+    private void chooseLocalFolder() {
+        if (!permitted()) { askPermission(); return; }
+        if (localFolders.isEmpty()) {
+            toast(loadingLibrary ? "正在读取音乐文件夹。" : "还没有找到含音乐的文件夹。");
+            return;
+        }
+        List<String> folders = new ArrayList<>(localFolders.keySet());
+        String[] names = new String[folders.size()];
+        for (int i = 0; i < folders.size(); i++) {
+            String folder = folders.get(i);
+            names[i] = folderName(folder) + " · " + localFolders.get(folder).size() + " 首";
+        }
+        new AlertDialog.Builder(this).setTitle("选择文件夹")
+            .setSingleChoiceItems(names, folders.indexOf(localFolder), (dialog, index) -> {
+                selectLocalFolder(folders.get(index));
+                dialog.dismiss();
+            })
+            .setNegativeButton("取消", null).show();
+    }
+
+    private void selectLocalFolder(String folder) {
+        if (!permitted()) { askPermission(); return; }
+        if (!localFolder.equals(folder)) selectedLocal.clear();
+        localFolder = folder;
+        getSharedPreferences("local-music", MODE_PRIVATE).edit().putString("folder", folder).apply();
+        renderLocal();
+    }
+
+    private String folderName(String folder) {
+        int separator = folder.indexOf('/');
+        if (separator < 0) return folder;
+        String volume = folder.substring(0, separator);
+        String path = folder.substring(separator + 1);
+        if (path.endsWith("/")) path = path.substring(0, path.length() - 1);
+        if (path.isEmpty()) path = "根目录";
+        return MediaStore.VOLUME_EXTERNAL_PRIMARY.equals(volume) ? path : path + " · " + volume;
+    }
+
     private void renderLocal() {
-        note.setText(localHint);
+        boolean all = localFolder.isEmpty();
+        boolean choosing = !selectedLocal.isEmpty();
+        boolean deleting = !pendingDeletion.isEmpty();
+        localActions.setVisibility(choosing ? View.VISIBLE : View.GONE);
+        selectionCount.setText("已选 " + selectedLocal.size() + " 首");
+        deleteSelected.setEnabled(!deleting);
+        cancelSelection.setEnabled(!deleting);
+        style(folderChoice, !all);
+        style(allMusic, all);
+        List<PlaybackService.Item> items = all ? allLocalTracks
+            : localFolders.getOrDefault(localFolder, Collections.emptyList());
+        String summary = items.isEmpty() ? "没有找到音乐。" : items.size() + " 首 · 长按歌曲多选";
+        if (loadingLibrary && allLocalTracks.isEmpty()) summary = "正在读取手机音乐…";
+        if (localError != null) summary = "无法读取本地音乐 · " + localError;
+        note.setText((all ? "" : folderName(localFolder) + " · ") + summary);
         results.removeAllViews();
-        for (int index = 0; index < localLibrary.size(); index++) {
-            PlaybackService.Item item = localLibrary.get(index);
+        for (int index = 0; index < items.size(); index++) {
+            PlaybackService.Item item = items.get(index);
             int position = index;
             LinearLayout card = card(item.title, item.subtitle);
-            card.setClickable(true);
-            card.setFocusable(true);
-            card.setOnClickListener(view -> {
+            LinearLayout entry = card;
+            if (choosing) {
+                entry = row();
+                boolean checked = selectedLocal.contains(item.uri);
+                entry.setBackground(round(checked ? PALE : Color.WHITE, 13));
+                entry.setSelected(checked);
+                CheckBox check = new CheckBox(this);
+                check.setChecked(checked);
+                check.setClickable(false);
+                check.setFocusable(false);
+                check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                entry.addView(check);
+                card.setBackground(null);
+                entry.addView(card, new LinearLayout.LayoutParams(0, -2, 1));
+            }
+            entry.setFocusable(true);
+            entry.setOnLongClickListener(view -> {
+                toggleLocalSelection(item.uri);
+                return true;
+            });
+            entry.setOnClickListener(view -> {
+                if (!selectedLocal.isEmpty()) { toggleLocalSelection(item.uri); return; }
                 if (service == null) { toast("播放器正在启动，请重试。"); return; }
                 previewRequest++;
                 startService(new Intent(this, PlaybackService.class));
-                service.playLocal(localLibrary, position);
+                service.playLocal(items, position);
                 refreshPlayer();
             });
-            addCard(card);
+            addCard(entry);
+        }
+    }
+
+    private void toggleLocalSelection(String uri) {
+        if (!pendingDeletion.isEmpty()) return;
+        if (!selectedLocal.remove(uri)) selectedLocal.add(uri);
+        renderLocal();
+    }
+
+    private void deleteLocalSelection() {
+        if (selectedLocal.isEmpty() || !pendingDeletion.isEmpty()) return;
+        List<Uri> choices = new ArrayList<>();
+        for (String uri : selectedLocal) choices.add(Uri.parse(uri));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            pendingDeletion = choices;
+            renderLocal();
+            try {
+                IntentSender prompt = MediaStore.createDeleteRequest(getContentResolver(), choices).getIntentSender();
+                startIntentSenderForResult(prompt, DELETE_MEDIA, null, 0, 0, 0);
+            } catch (IntentSender.SendIntentException | RuntimeException error) {
+                finishLocalDeletion();
+                toast("无法打开系统删除确认。");
+            }
+        } else {
+            new AlertDialog.Builder(this).setTitle("删除选中的歌曲？")
+                .setMessage("将从手机永久删除 " + choices.size() + " 首歌曲。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (dialog, which) -> {
+                    pendingDeletion = choices;
+                    deletionIndex = 0;
+                    renderLocal();
+                    deleteNextLegacy(true);
+                }).show();
+        }
+    }
+
+    private void deleteNextLegacy(boolean requestPermission) {
+        if (deletionIndex >= pendingDeletion.size()) { finishLocalDeletion(); return; }
+        Uri uri = pendingDeletion.get(deletionIndex);
+        workers.execute(() -> {
+            try {
+                boolean deleted = getContentResolver().delete(uri, null, null) > 0;
+                onMain(() -> afterLegacyDelete(uri, deleted));
+            } catch (RecoverableSecurityException error) {
+                onMain(() -> {
+                    if (requestPermission) {
+                        try {
+                            startIntentSenderForResult(error.getUserAction().getActionIntent().getIntentSender(),
+                                DELETE_MEDIA_LEGACY, null, 0, 0, 0);
+                            return;
+                        } catch (IntentSender.SendIntentException | RuntimeException ignored) {}
+                    }
+                    afterLegacyDelete(uri, false);
+                });
+            } catch (RuntimeException error) {
+                onMain(() -> afterLegacyDelete(uri, false));
+            }
+        });
+    }
+
+    private void afterLegacyDelete(Uri uri, boolean deleted) {
+        if (deleted) deletedLocal.add(uri.toString());
+        deletionIndex++;
+        deleteNextLegacy(true);
+    }
+
+    private void finishLocalDeletion() {
+        int count = deletedLocal.size();
+        if (count > 0) {
+            selectedLocal.removeAll(deletedLocal);
+            if (service != null) service.removeLocalTracks(deletedLocal);
+            toast("已删除 " + count + " 首" + (count < pendingDeletion.size() ? "，部分歌曲未删除。" : "。"));
+        } else if (deletionIndex > 0) {
+            toast("未能删除选中的歌曲。");
+        }
+        pendingDeletion = Collections.emptyList();
+        deletedLocal.clear();
+        deletionIndex = 0;
+        if (localPage) {
+            renderLocal();
+            if (count > 0) loadLibrary();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == DELETE_MEDIA && !pendingDeletion.isEmpty()) {
+            if (resultCode == RESULT_OK) {
+                for (Uri uri : pendingDeletion) deletedLocal.add(uri.toString());
+            }
+            finishLocalDeletion();
+        } else if (requestCode == DELETE_MEDIA_LEGACY && !pendingDeletion.isEmpty()) {
+            if (resultCode == RESULT_OK) deleteNextLegacy(false);
+            else finishLocalDeletion();
         }
     }
 
     private void refreshPlayer() {
+        for (PlaybackOrder.Mode mode : PlaybackOrder.Mode.values()) {
+            Button choice = modeButtons.get(mode);
+            boolean selectedMode = service != null && service.mode() == mode;
+            choice.setEnabled(service != null);
+            if (choice.isSelected() != selectedMode) {
+                choice.setSelected(selectedMode);
+                style(choice, selectedMode);
+            }
+        }
         PlaybackService.Item item = service == null ? null : service.current();
         if (item == null) {
             nowTitle.setText("选择一首歌播放");
             nowHint.setText("");
             play.setText("播放");
+            play.setEnabled(false);
             seek.setEnabled(false);
             speed.setEnabled(false);
-            speed.setText("1.0×");
+            speed.setText("倍速 1.00×");
             previous.setEnabled(false);
             next.setEnabled(false);
             return;
@@ -656,10 +924,11 @@ public class MainActivity extends Activity {
         }
         seek.setEnabled(duration > 0);
         play.setText(service.playing() ? "暂停" : "播放");
+        play.setEnabled(service.canPlay());
         speed.setEnabled(true);
-        speed.setText(String.format(Locale.ROOT, "%.2f×", service.speed()));
-        previous.setEnabled(!item.uri.isEmpty());
-        next.setEnabled(!item.uri.isEmpty());
+        speed.setText(String.format(Locale.ROOT, "倍速 %.2f×", service.speed()));
+        previous.setEnabled(service.canSkip(false));
+        next.setEnabled(service.canSkip(true));
         if (selected != null && preparedAudio != null && duration > 0 && service.position() > 0
             && item.speedKey.equals(key(selected)) && playable != selected) {
             playable = selected;
@@ -787,7 +1056,7 @@ public class MainActivity extends Activity {
     }
 
     private int dp(float n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-    private String key(MusicSources.Track track) { return track.source.name() + ":" + track.id; }
+    private String key(MusicSources.Track track) { return track.key(); }
     private String audioPermission() { return Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE; }
     private boolean permitted() { return checkSelfPermission(audioPermission()) == PackageManager.PERMISSION_GRANTED; }
     private void askPermission() { requestPermissions(new String[]{audioPermission()}, PERMISSION); }

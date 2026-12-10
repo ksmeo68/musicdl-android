@@ -23,6 +23,7 @@ import android.os.SystemClock;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.io.File;
 import java.io.FileInputStream;
 
@@ -58,13 +59,17 @@ public class PlaybackService extends Service {
     private AudioFocusRequest focus;
     private MediaPlayer player;
     private List<Item> queue = Collections.emptyList();
+    private final PlaybackOrder order = new PlaybackOrder();
     private Item current;
-    private int queueIndex = -1;
     private boolean ready;
     private String status = "";
 
     @Override public void onCreate() {
         super.onCreate();
+        String savedMode = getSharedPreferences("playback", MODE_PRIVATE)
+            .getString("mode", PlaybackOrder.Mode.SEQUENTIAL.name());
+        try { order.mode(PlaybackOrder.Mode.valueOf(savedMode)); }
+        catch (IllegalArgumentException ignored) {}
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel(CHANNEL, "音乐播放", NotificationManager.IMPORTANCE_LOW));
         audioManager = getSystemService(AudioManager.class);
@@ -97,22 +102,27 @@ public class PlaybackService extends Service {
     }
 
     void playLocal(List<Item> items, int index) {
+        if (index < 0 || index >= items.size()) return;
         queue = new ArrayList<>(items);
-        loadLocal(index);
+        order.reset(queue.size(), index);
+        startItem(queue.get(index), null);
+    }
+
+    void removeLocalTracks(Set<String> deleted) {
+        if (current == null || queue.isEmpty()) return;
+        if (deleted.contains(current.uri)) {
+            close();
+        } else if (queue.removeIf(item -> deleted.contains(item.uri))) {
+            order.reset(queue.size(), queue.indexOf(current));
+        }
     }
 
     void pauseForPreview() { pause(); }
 
     void playPreview(MusicSources.Track track, File file) {
         queue = Collections.emptyList();
-        queueIndex = -1;
-        startItem(new Item("", track.title, track.byline(), track.source.name() + ":" + track.id), file);
-    }
-
-    private void loadLocal(int index) {
-        if (index < 0 || index >= queue.size()) return;
-        queueIndex = index;
-        startItem(queue.get(index), null);
+        order.reset(0, -1);
+        startItem(new Item("", track.title, track.byline(), track.key()), file);
     }
 
     private void startItem(Item item, File preview) {
@@ -135,6 +145,7 @@ public class PlaybackService extends Service {
             opening.setOnPreparedListener(prepared -> {
                 if (prepared != player) return;
                 ready = true;
+                prepared.setLooping(order.mode() == PlaybackOrder.Mode.REPEAT_ONE);
                 resume();
             });
             opening.setOnErrorListener((failed, what, extra) -> {
@@ -143,8 +154,13 @@ public class PlaybackService extends Service {
             });
             opening.setOnCompletionListener(completed -> {
                 if (completed != player) return;
-                if (queueIndex >= 0 && queueIndex < queue.size() - 1) loadLocal(queueIndex + 1);
-                else { status = "播放结束"; updateSession(); }
+                int next = order.completed();
+                if (next >= 0) startItem(queue.get(next), null);
+                else {
+                    audioManager.abandonAudioFocusRequest(focus);
+                    status = "播放结束";
+                    updateSession();
+                }
             });
             opening.prepareAsync();
             main.postDelayed(() -> {
@@ -194,7 +210,20 @@ public class PlaybackService extends Service {
     }
 
     void next(boolean forward) {
-        if (queueIndex >= 0) loadLocal(queueIndex + (forward ? 1 : -1));
+        int index = order.skip(forward);
+        if (index >= 0) startItem(queue.get(index), null);
+    }
+
+    boolean canSkip(boolean forward) { return order.canSkip(forward); }
+    boolean canPlay() { return ready && player != null; }
+
+    PlaybackOrder.Mode mode() { return order.mode(); }
+
+    void setMode(PlaybackOrder.Mode mode) {
+        if (mode == order.mode()) return;
+        order.mode(mode);
+        getSharedPreferences("playback", MODE_PRIVATE).edit().putString("mode", mode.name()).apply();
+        if (ready && player != null) player.setLooping(mode == PlaybackOrder.Mode.REPEAT_ONE);
     }
 
     float speed() {
@@ -275,6 +304,8 @@ public class PlaybackService extends Service {
 
     private void close() {
         releasePlayer();
+        queue = Collections.emptyList();
+        order.reset(0, -1);
         audioManager.abandonAudioFocusRequest(focus);
         current = null;
         session.setActive(false);

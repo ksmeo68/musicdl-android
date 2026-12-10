@@ -19,9 +19,16 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class MusicSources {
     static final String UA = "Mozilla/5.0";
+    private static final String BILI_UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36";
+    private static final Pattern BILI_VIDEO = Pattern.compile(
+        "(?i)(?:^|https://(?:www\\.|m\\.)?bilibili\\.com/video/)(BV[0-9a-z]{10})(?=$|[/?#\\s])");
+    private static final Pattern BILI_SHORT_LINK = Pattern.compile("https://b23\\.tv/[A-Za-z0-9]+");
+    private static final Pattern BILI_PART = Pattern.compile("[?&]p=([1-9][0-9]{0,7})(?=&|#|$)");
     enum Source {
         BILI("哔哩哔哩", "https://www.bilibili.com/"),
         KUGOU("酷狗音乐", "https://www.kugou.com/"),
@@ -37,21 +44,29 @@ final class MusicSources {
         final String title;
         final String artist;
         final int seconds;
+        final int part;
+        final long cid;
         final String bridge, label, link;
         Track(Source source, String id, String title, String artist, int seconds) {
             this(source, id, title, artist, seconds, "", source.label, "");
         }
         Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link) {
+            this(source, id, title, artist, seconds, bridge, label, link, 1, 0);
+        }
+        Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link,
+              int part, long cid) {
             this.source = source; this.id = id; this.title = title; this.artist = artist; this.seconds = seconds;
             this.bridge = bridge; this.label = label; this.link = link;
+            this.part = part; this.cid = cid;
         }
+        String key() { return source.name() + ":" + id + (part > 1 ? ":p" + part : ""); }
         String byline() {
             return label + (artist.isEmpty() ? "" : " · " + (source == Source.BILI ? "UP 主 " : "") + artist)
-                + (seconds > 0 ? " · " + clock(seconds) : "");
+                + (part > 1 ? " · P" + part : "") + (seconds > 0 ? " · " + clock(seconds) : "");
         }
         String page() {
             if (source == Source.DESKTOP) return link;
-            if (source == Source.BILI) return source.referer + "video/" + id + "/";
+            if (source == Source.BILI) return source.referer + "video/" + id + "/" + (part > 1 ? "?p=" + part : "");
             if (source == Source.KUWO) return source.referer + "play_detail/" + id;
             return "https://www.kugou.com/song/#hash=" + id;
         }
@@ -72,18 +87,20 @@ final class MusicSources {
         return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);
     }
 
+    static boolean isBiliReference(String query) {
+        return BILI_VIDEO.matcher(query).find() || BILI_SHORT_LINK.matcher(query).find();
+    }
+
     static List<Track> search(Source source, String query) throws Exception {
         JSONArray entries;
         switch (source) {
             case BILI:
                 query = expandBiliLink(query);
-                java.util.regex.Matcher reference = java.util.regex.Pattern.compile("(?i)(?:^|https://(?:www\\.|m\\.)?bilibili\\.com/video/)(BV[0-9a-z]{10})(?=$|[/?#\\s])").matcher(query);
+                Matcher reference = BILI_VIDEO.matcher(query);
                 if (reference.find()) {
                     String video = "BV" + reference.group(1).substring(2);
-                    JSONObject detail = biliDetail(video);
-                    JSONObject owner = detail.optJSONObject("owner");
-                    return Collections.singletonList(new Track(source, video, first(detail, "title"),
-                        owner == null ? "" : first(owner,"name"), detail.optInt("duration")));
+                    Matcher part = BILI_PART.matcher(query.substring(reference.end()).split("\\s", 2)[0]);
+                    return biliTracks(video, part.find() ? Integer.parseInt(part.group(1)) : 0);
                 }
                 entries = object(biliWebSearch(query), "data").optJSONArray("result");
                 break;
@@ -144,53 +161,13 @@ final class MusicSources {
 
     static Media resolve(Track track) throws Exception {
         if (track.source == Source.DESKTOP) return DesktopSources.resolve(track);
+        if (track.source == Source.BILI) return resolveBili(track);
         Map<String, String> headers = headers(track.page());
         List<String> urls = new ArrayList<>();
         int seconds = track.seconds;
         String mime = "audio/mpeg";
         String extension = ".mp3";
         switch (track.source) {
-            case BILI:
-                JSONObject detail = biliDetail(track.id);
-                JSONArray pages = detail.optJSONArray("pages");
-                if (pages == null || pages.length() != 1)
-                    throw new IOException("这条是多分集视频，请选一条单曲结果。");
-                JSONObject part = pages.getJSONObject(0);
-                long cid = part.optLong("cid");
-                if (cid <= 0) throw new IOException("平台没有返回音轨。");
-                seconds = part.optInt("duration", seconds);
-                JSONObject player;
-                try {
-                    player = object(bili("https://api.bilibili.com/x/player/playurl?fnval=16&bvid="
-                        + track.id + "&cid=" + cid, track.page()), "data");
-                } catch (IOException first) {
-                    try {
-                        player = object(bili("https://api.bilibili.com/x/player/wbi/playurl?" + signedQuery(
-                            parameters("bvid", track.id, "cid", Long.toString(cid), "fnval", "16")), track.page()), "data");
-                    } catch (IOException alternate) {
-                        JSONObject pagePlayer = biliPageData(track.page(), "window.__playinfo__=");
-                        player = object(pagePlayer, "data");
-                        if (player.length() == 0) throw alternate;
-                    }
-                }
-                JSONObject dash = player.optJSONObject("dash");
-                JSONArray audio = dash == null ? null : dash.optJSONArray("audio");
-                if (audio != null) {
-                    List<JSONObject> audioStreams = new ArrayList<>();
-                    for (int index = 0; index < audio.length(); index++) {
-                        JSONObject item = audio.optJSONObject(index);
-                        if (item != null && item.optString("codecs", "mp4a").startsWith("mp4a")) audioStreams.add(item);
-                    }
-                    audioStreams.sort(Comparator.comparingInt(a -> -a.optInt("bandwidth")));
-                    for (JSONObject stream : audioStreams) {
-                        addUrl(urls, first(stream, "baseUrl", "base_url"));
-                        addUrls(urls, stream.opt("backupUrl"));
-                        addUrls(urls, stream.opt("backup_url"));
-                    }
-                }
-                mime = "audio/mp4";
-                extension = ".m4a";
-                break;
             case KUGOU:
                 String key = md5(track.id + "kgcloudv2");
                 JSONObject result = getJson("https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=download"
@@ -205,6 +182,85 @@ final class MusicSources {
         }
         if (urls.isEmpty()) throw new IOException("这个来源没有提供可用音频，请试另一条结果。");
         return new Media(Collections.unmodifiableList(urls), headers, mime, extension, seconds);
+    }
+
+    private static List<Track> biliTracks(String video, int requestedPart) throws Exception {
+        JSONObject detail = biliDetail(video);
+        JSONObject owner = detail.optJSONObject("owner");
+        String artist = owner == null ? "" : first(owner, "name");
+        String title = first(detail, "title");
+        JSONArray pages = detail.optJSONArray("pages");
+        List<Track> tracks = new ArrayList<>();
+        if (pages != null) {
+            for (int i = 0; i < pages.length(); i++) {
+                JSONObject page = pages.optJSONObject(i);
+                if (page == null || page.optLong("cid") <= 0) continue;
+                int part = page.optInt("page", i + 1);
+                if (requestedPart != 0 && requestedPart != part) continue;
+                String partName = first(page, "part");
+                String name = pages.length() == 1 ? title
+                    : title + " · " + (partName.isEmpty() ? "P" + part : partName);
+                tracks.add(new Track(Source.BILI, video, name, artist, page.optInt("duration"),
+                    "", Source.BILI.label, "", part, page.optLong("cid")));
+            }
+        }
+        if (!tracks.isEmpty()) return tracks;
+        if ((pages == null || pages.length() == 0) && requestedPart <= 1 && detail.optLong("cid") > 0)
+            return Collections.singletonList(new Track(Source.BILI, video, title, artist, detail.optInt("duration"),
+                "", Source.BILI.label, "", 1, detail.optLong("cid")));
+        throw new IOException(requestedPart > 0 ? "B 站没有找到指定分 P 的音轨。"
+            : "B 站没有返回这条视频的音轨。");
+    }
+
+    private static Media resolveBili(Track track) throws Exception {
+        Track part = track.cid > 0 ? track : biliTracks(track.id, track.part).get(0);
+        String page = part.page();
+        String base = "https://api.bilibili.com/x/player/";
+        IOException failure = new IOException("B 站没有返回可播放的音轨。");
+        try {
+            Media media = biliMedia(object(bili(base + "playurl?bvid=" + part.id + "&cid=" + part.cid
+                + "&qn=16&fnval=16&fnver=0&fourk=1", page), "data"), part);
+            if (media != null) return media;
+        } catch (IOException error) { failure = error; }
+        try {
+            Media media = biliMedia(object(bili(base + "wbi/playurl?" + signedQuery(parameters(
+                "bvid", part.id, "cid", Long.toString(part.cid), "qn", "16", "fnval", "4048",
+                "fnver", "0", "fourk", "1")), page), "data"), part);
+            if (media != null) return media;
+        } catch (IOException error) { failure = error; }
+        try {
+            Media media = biliMedia(object(biliPageData(page, "window.__playinfo__"), "data"), part);
+            if (media != null) return media;
+        } catch (IOException error) { failure.addSuppressed(error); }
+        throw failure;
+    }
+
+    private static Media biliMedia(JSONObject player, Track part) {
+        JSONObject dash = player.optJSONObject("dash");
+        JSONArray audio = dash == null ? null : dash.optJSONArray("audio");
+        if (audio == null) return null;
+        List<JSONObject> streams = new ArrayList<>();
+        for (int i = 0; i < audio.length(); i++) {
+            JSONObject stream = audio.optJSONObject(i);
+            if (stream != null && stream.optString("codecs", "mp4a").startsWith("mp4a")) streams.add(stream);
+        }
+        streams.sort(Comparator.comparingInt((JSONObject stream) -> stream.optInt("bandwidth")).reversed());
+        List<String> urls = new ArrayList<>();
+        for (JSONObject stream : streams) {
+            addUrl(urls, stream.optString("baseUrl"));
+            addUrl(urls, stream.optString("base_url"));
+            addUrls(urls, stream.opt("backupUrl"));
+            addUrls(urls, stream.opt("backup_url"));
+        }
+        if (urls.isEmpty()) return null;
+        // Prefer standard CDN endpoints over edge nodes tied to a specific local route.
+        urls.sort(Comparator.comparing(url -> url.contains(".mcdn.bilivideo.cn/")));
+        Map<String,String> headers = headers(part.page());
+        headers.put("User-Agent", BILI_UA);
+        headers.put("Accept-Encoding", "identity");
+        int duration = dash.optInt("duration");
+        return new Media(Collections.unmodifiableList(urls), headers, "audio/mp4", ".m4a",
+            duration > 0 ? duration : part.seconds);
     }
 
     static HttpURLConnection connect(String url, Map<String, String> headers) throws IOException {
@@ -227,8 +283,7 @@ final class MusicSources {
     private static long lastBiliSessionAttempt;
 
     private static String expandBiliLink(String query) throws IOException {
-        java.util.regex.Matcher shortLink = java.util.regex.Pattern
-            .compile("https://b23\\.tv/[A-Za-z0-9]+").matcher(query);
+        Matcher shortLink = BILI_SHORT_LINK.matcher(query);
         if (!shortLink.find()) return query;
         HttpURLConnection connection = connect(shortLink.group(), headers(Source.BILI.referer));
         try {
@@ -263,24 +318,31 @@ final class MusicSources {
     }
 
     private static JSONObject biliDetail(String video) throws Exception {
-        ensureBiliSession();
         String page = Source.BILI.referer + "video/" + video + "/";
         try {
-            return object(bili("https://api.bilibili.com/x/web-interface/view?bvid=" + video, page), "data");
+            JSONObject detail = object(bili("https://api.bilibili.com/x/web-interface/view?bvid=" + video, page), "data");
+            if (detail.length() > 0) return detail;
+            throw new IOException("B 站没有返回视频信息。");
         } catch (IOException initial) {
             // Read the public page as an alternative when the detail API is temporarily unavailable.
-            JSONObject detail = biliPageData(page, "window.__INITIAL_STATE__=").optJSONObject("videoData");
-            if (detail == null || detail.optJSONArray("pages") == null) throw initial;
-            return detail;
+            try {
+                JSONObject detail = biliPageData(page, "window.__INITIAL_STATE__").optJSONObject("videoData");
+                if (detail != null) return detail;
+            } catch (IOException alternate) { initial.addSuppressed(alternate); }
+            throw initial;
         }
     }
 
     private static JSONObject biliPageData(String page, String marker) throws Exception {
         String html = read(page, biliHeaders(page, page));
-        int start = html.indexOf(marker);
-        if (start < 0) return new JSONObject();
-        Object result = new org.json.JSONTokener(html.substring(start + marker.length())).nextValue();
-        return result instanceof JSONObject ? (JSONObject)result : new JSONObject();
+        Matcher start = Pattern.compile(Pattern.quote(marker) + "\\s*=\\s*").matcher(html);
+        if (!start.find()) return new JSONObject();
+        try {
+            Object result = new org.json.JSONTokener(html.substring(start.end())).nextValue();
+            return result instanceof JSONObject ? (JSONObject)result : new JSONObject();
+        } catch (org.json.JSONException error) {
+            throw new IOException("B 站页面没有返回可读取的视频数据。", error);
+        }
     }
 
     private static Map<String,String> parameters(String... pairs) {
@@ -348,7 +410,7 @@ final class MusicSources {
 
     private static Map<String,String> biliHeaders(String url, String referer) throws IOException {
         Map<String,String> output = headers(referer);
-        output.put("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36");
+        output.put("User-Agent", BILI_UA);
         List<String> cookies = BILI_COOKIES.get(java.net.URI.create(url), Collections.emptyMap()).get("Cookie");
         if (cookies != null && !cookies.isEmpty()) output.put("Cookie", String.join("; ", cookies));
         return output;
@@ -405,6 +467,7 @@ final class MusicSources {
     }
 
     private static void addUrl(List<String> list, String candidate) {
+        if (candidate.startsWith("//")) candidate = "https:" + candidate;
         if (candidate.startsWith("http://")) candidate = "https://" + candidate.substring(7);
         if (candidate.startsWith("https://") && !candidate.matches(".*\\s.*") && !list.contains(candidate)) list.add(candidate);
     }
