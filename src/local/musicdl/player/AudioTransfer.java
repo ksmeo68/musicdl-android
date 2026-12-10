@@ -19,7 +19,7 @@ final class AudioTransfer {
             throws IOException {
         IOException last = new IOException("这个来源没有可用的音频链接。");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(85);
-        for (String url : media.urls.subList(0, Math.min(5, media.urls.size()))) {
+        for (String url : media.urls) {
             check(cancelled, deadline);
             try {
                 copy(url, media, file, cancelled, deadline);

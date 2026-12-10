@@ -253,10 +253,11 @@ final class MusicSources {
             addUrls(urls, stream.opt("backup_url"));
         }
         if (urls.isEmpty()) return null;
-        // Prefer standard CDN endpoints over edge nodes tied to a specific local route.
-        urls.sort(Comparator.comparing(url -> url.contains(".mcdn.bilivideo.cn/")));
         Map<String,String> headers = headers(part.page());
         headers.put("User-Agent", BILI_UA);
+        // Bilibili's CDN may reject a GET without a byte-range request.
+        headers.put("Range", "bytes=0-");
+        headers.put("Accept", "*/*");
         headers.put("Accept-Encoding", "identity");
         int duration = dash.optInt("duration");
         return new Media(Collections.unmodifiableList(urls), headers, "audio/mp4", ".m4a",
