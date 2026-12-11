@@ -20,8 +20,9 @@ Android 10 及以上可用的搜歌、试听、下载和本地音乐播放器。
 
 ## 音源
 
-- 手机上的应用可以直接使用酷我、酷狗和哔哩哔哩。B 站可粘贴视频链接或 BV 号，多分 P 的视频可单独选一集试听或下载。
-- 另外 54 个音源通过 Windows 电脑用 USB 接入。各平台是否能搜索和试听取决于平台接口及网络情况。
+- 酷我、酷狗和哔哩哔哩走原有的手机搜索线路。B 站可粘贴视频链接或 BV 号，多分 P 的视频可单独选一集试听或下载。
+- 另外 54 个来源由 APK 内的 musicdl 处理。在「来源」里任选或全选，手机会逐个发起搜索。各平台的网络、账号、版权、音频格式和接口会影响可用性。
+- 手机只显示它拿到可尝试播放的音轨。下载前会检查音频和时长。遇到手机暂不能处理的音轨，可通过 USB 尝试电脑端。
 - 手机的酷狗直连取不到音频时，可以通过 USB 连接助手使用电脑上的上游 musicdl 解析同一曲目。若要使用自己的酷狗会员登录信息，可把上游工具导出的 JSON 登录信息保存在电脑的 `%LOCALAPPDATA%\musicdl-finder\kugou-cookies.json`。各版本可用性以实际返回的完整音频为准。
 
 ## 通过 Windows 接入音源
@@ -39,6 +40,8 @@ python .\connect_phone.py
 
 ## 在 Windows 构建 APK
 
-需要 JDK 17、Android SDK Build Tools 34 及 Android 35 的 `android.jar`。构建脚本当前在 `D:\X` 下准备临时文件。已经配好本机默认路径时，在项目目录中运行 `.\build.ps1`。也可以传入 `-Jdk`、`-BuildTools` 和 `-AndroidJar` 使用其他安装位置。
+需要 JDK 17、Gradle 8.9、Python 3.13、Android SDK Platform 35 及 Build Tools 35.0.1。在 Windows 项目目录运行 `.\build.ps1`。可传入 `-Jdk`、`-Sdk`、`-Gradle` 和 `-Python` 指定安装路径。APK 支持 `arm64-v8a` 和 `x86_64`。
 
 输出文件为 `musicdl-音乐.apk`。构建签名使用本地 `dev-signing.p12`，首次构建时会自动生成。覆盖升级时需使用之前的签名文件。
+
+APK 内集成了 CharlesPikachu 的 musicdl，适用 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)。

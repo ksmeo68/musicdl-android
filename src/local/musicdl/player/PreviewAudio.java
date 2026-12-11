@@ -6,7 +6,10 @@ import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
 import android.util.Log;
+import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
@@ -77,6 +80,7 @@ final class PreviewAudio {
     private static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled, boolean extractAudio)
             throws IOException {
         checkCancelled(cancelled);
+        if (media.hls) return loadHls(media, directory, cancelled);
         File file = File.createTempFile("musicdl-preview-", media.extension, directory);
         File incoming = file;
         boolean retained = false;
@@ -95,6 +99,72 @@ final class PreviewAudio {
         }
     }
 
+    private static PreviewAudio loadHls(MusicSources.Media media, File directory, BooleanSupplier cancelled) throws IOException {
+        File stream = File.createTempFile("musicdl-stream-", ".hls", directory);
+        File audio = null;
+        File kept = null;
+        try {
+            PhoneSources.fetchHls(media, stream, cancelled);
+            checkCancelled(cancelled);
+            byte[] signature = new byte[8];
+            try (DataInputStream input = new DataInputStream(new FileInputStream(stream))) { input.readFully(signature); }
+            String prefix = new String(signature, java.nio.charset.StandardCharsets.US_ASCII);
+            String mime = validate(stream, media);
+            String extension = null;
+            if (prefix.startsWith("fLaC") && mime.equals("audio/flac")) extension = ".flac";
+            else if (prefix.startsWith("OggS")) { extension = ".ogg"; mime = "audio/ogg"; }
+            else if (mime.equals("audio/mpeg") && (prefix.startsWith("ID3") || (signature[0] & 0xff) == 0xff))
+                extension = ".mp3";
+            else if (mime.equals("audio/flac") && prefix.endsWith("ftyp")) { extension = ".m4a"; mime = "audio/mp4"; }
+            if (extension != null) {
+                kept = stream;
+                return new PreviewAudio(stream, new MusicSources.Media(media.urls, media.headers, mime, extension, media.seconds));
+            }
+            boolean mp3 = mime.equals("audio/mpeg");
+            MusicSources.Media output = mp3
+                ? new MusicSources.Media(media.urls, media.headers, "audio/mpeg", ".mp3", media.seconds) : media;
+            audio = File.createTempFile("musicdl-preview-", output.extension, directory);
+            if (mp3) copyMp3Track(stream, audio, cancelled);
+            else copyAacTrack(stream, audio, cancelled);
+            validate(audio, output);
+            kept = audio;
+            return new PreviewAudio(audio, output);
+        } finally {
+            if (kept != stream) stream.delete();
+            if (audio != null && kept != audio) audio.delete();
+        }
+    }
+
+    private static void copyMp3Track(File stream, File audio, BooleanSupplier cancelled) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(stream.getAbsolutePath());
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                if (!"audio/mpeg".equals(extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME))) continue;
+                extractor.selectTrack(i);
+                ByteBuffer buffer = ByteBuffer.allocate(64 * 1024);
+                try (FileOutputStream out = new FileOutputStream(audio)) {
+                    while (extractor.getSampleTime() >= 0) {
+                        checkCancelled(cancelled);
+                        long size = extractor.getSampleSize();
+                        if (size <= 0 || size > buffer.capacity()
+                                || (extractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_ENCRYPTED) != 0)
+                            throw new IOException("来源提供了无法保存的 MP3 音轨。");
+                        buffer.clear();
+                        int written = extractor.readSampleData(buffer, 0);
+                        if (written != size) throw new IOException("MP3 音频没有传输完整。");
+                        out.write(buffer.array(), 0, written);
+                        if (!extractor.advance()) break;
+                    }
+                }
+                return;
+            }
+            throw new IOException("来源没有可保存的 MP3 音轨。");
+        } catch (RuntimeException error) {
+            throw new IOException("无法读取来源的 MP3 音轨。", error);
+        } finally { extractor.release(); }
+    }
+
     private static void copyAacTrack(File video, File audio, BooleanSupplier cancelled) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         try {
@@ -109,9 +179,9 @@ final class PreviewAudio {
                 }
                 extractor.unselectTrack(i);
             }
-            throw new IOException("B 站视频没有可保存的 AAC 音轨。");
+            throw new IOException("来源没有可保存的 AAC 音轨。");
         } catch (RuntimeException error) {
-            throw new IOException("无法读取 B 站视频中的音轨。", error);
+            throw new IOException("无法读取来源的 AAC 音轨。", error);
         } finally { extractor.release(); }
     }
 
@@ -144,10 +214,11 @@ final class PreviewAudio {
         if (cancelled.getAsBoolean()) throw new InterruptedIOException("已取消试听。");
     }
 
-    private static void validate(File file, MusicSources.Media media) throws IOException {
+    private static String validate(File file, MusicSources.Media media) throws IOException {
         MediaExtractor extractor = new MediaExtractor();
         long durationMillis = 0;
         boolean hasSamples = false;
+        String detectedMime = "";
         try {
             extractor.setDataSource(file.getAbsolutePath());
             for (int i = 0; i < extractor.getTrackCount(); i++) {
@@ -158,7 +229,7 @@ final class PreviewAudio {
                 hasSamples = extractor.getSampleTrackIndex() == i && extractor.getSampleTime() >= 0;
                 if (format.containsKey(MediaFormat.KEY_DURATION))
                     durationMillis = format.getLong(MediaFormat.KEY_DURATION) / 1000;
-                if (hasSamples) break;
+                if (hasSamples) { detectedMime = mime; break; }
                 extractor.unselectTrack(i);
             }
         } catch (RuntimeException error) {
@@ -173,6 +244,7 @@ final class PreviewAudio {
         }
         if (durationMillis > 0 && media.seconds > 0 && durationMillis + 4000 < media.seconds * 850L)
             throw new IOException("音频长度对不上，可能是试听片段或传输中断。");
+        return detectedMime;
     }
 }
 

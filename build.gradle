@@ -1,0 +1,49 @@
+plugins {
+    id 'com.android.application' version '8.7.3'
+    id 'com.chaquo.python' version '17.1.0'
+}
+
+android {
+    namespace 'local.musicdl.player'
+    compileSdk 35
+    buildToolsVersion '35.0.1'
+
+    defaultConfig {
+        applicationId 'local.musicdl.player'
+        minSdk 29
+        targetSdk 35
+        versionCode 13
+        versionName '1.8.0'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src']
+            res.srcDirs = ['res']
+            assets.srcDirs = ['assets']
+            python.srcDirs = ['phone']
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.13'
+        def python = providers.environmentVariable('MUSICDL_BUILD_PYTHON').orNull
+        if (python) buildPython(python)
+        def wheelhouse = providers.environmentVariable('MUSICDL_WHEEL_DIR').orNull
+        pip {
+            // Some desktop-only dependencies have no Android wheel. Keep the runtime set explicit.
+            options('--no-deps', '--index-url', 'https://pypi.org/simple', '--extra-index-url', 'https://chaquo.com/pypi-13.1/')
+            if (wheelhouse) options('--no-index', '--find-links', wheelhouse)
+            install('-r', 'phone/requirements.txt')
+        }
+    }
+}

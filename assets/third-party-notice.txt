@@ -1,0 +1,5 @@
+musicdl 2.14.2
+Copyright (c) 2018–2026 CharlesPikachu
+https://github.com/CharlesPikachu/musicdl
+PolyForm Noncommercial License 1.0.0
+https://polyformproject.org/licenses/noncommercial/1.0.0

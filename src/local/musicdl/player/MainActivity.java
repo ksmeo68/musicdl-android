@@ -668,12 +668,12 @@ public class MainActivity extends Activity {
         CharSequence[] labels = new CharSequence[count];
         boolean[] choices = new boolean[count];
         for (int i = 0; i < direct.length; i++) {
-            labels[i] = direct[i].label + " · 手机直连";
+            labels[i] = direct[i].label;
             choices[i] = enabled.contains(direct[i]);
         }
         for (int i = 0; i < extraSources.size(); i++) {
             DesktopSources.Option item = extraSources.get(i);
-            labels[i + direct.length] = item.label + " · 电脑";
+            labels[i + direct.length] = item.label;
             choices[i + direct.length] = extraEnabled.contains(item.id);
         }
         Runnable apply = () -> {
@@ -713,7 +713,7 @@ public class MainActivity extends Activity {
             ? EnumSet.of(MusicSources.Source.BILI) : EnumSet.copyOf(enabled);
         List<DesktopSources.Option> extras = new ArrayList<>();
         if (!isBiliLink) for (DesktopSources.Option source : extraSources) if (extraEnabled.contains(source.id)) extras.add(source);
-        String token = desktopToken;
+        String token = desktopConnected ? desktopToken : "";
         searchesRemaining = local.size() + extras.size();
         searchHint = "正在搜索…";
         renderSearch();
@@ -727,28 +727,25 @@ public class MainActivity extends Activity {
                 onMain(() -> addResults(id, null, source.label + " · " + message(error)));
             }
         });
-        if (!extras.isEmpty()) workers.execute(() -> {
-            boolean available = DesktopSources.available(token);
-            onMain(() -> {
-                if (searchRequest != id) return;
-                desktopConnected = available;
-                updateSourceButton();
-                if (!available) {
-                    searchesRemaining -= extras.size() - 1;
-                    addResults(id, null, "电脑未连接，已跳过 " + extras.size() + " 个电脑来源。");
-                    return;
-                }
-                for (DesktopSources.Option source : extras) searchWorkers.execute(() -> {
-                    if (searchRequest != id) return;
-                    try {
-                        List<MusicSources.Track> found = DesktopSources.search(token, source, text);
-                        onMain(() -> addResults(id, found, null));
-                    } catch (Exception error) {
-                        onMain(() -> addResults(id, null, source.label + " · " + message(error)));
-                    }
-                });
-            });
+        for (DesktopSources.Option source : extras) searchWorkers.execute(() -> {
+            if (searchRequest != id) return;
+            try {
+                List<MusicSources.Track> found = searchExtra(source, text, token);
+                onMain(() -> addResults(id, found, null));
+            } catch (Exception error) {
+                onMain(() -> addResults(id, null, source.label + " · " + message(error)));
+            }
         });
+    }
+
+    private List<MusicSources.Track> searchExtra(DesktopSources.Option source, String text, String token) throws Exception {
+        try {
+            List<MusicSources.Track> found = PhoneSources.search(getApplicationContext(), source, text);
+            if (!found.isEmpty() || token.isEmpty()) return found;
+        } catch (Exception error) {
+            if (token.isEmpty()) throw error;
+        }
+        return DesktopSources.search(token, source, text);
     }
 
     private void addResults(int request, List<MusicSources.Track> found, String error) {
@@ -762,7 +759,16 @@ public class MainActivity extends Activity {
     }
 
     private void renderSearch() {
-        note.setText(searchHint + (failures.isEmpty() ? "" : "\n" + String.join("\n", failures)));
+        boolean showDetails = failures.size() > 1;
+        String status = searchHint;
+        if (showDetails) status += "\n" + failures.size() + " 个来源未返回结果 · 点此查看";
+        else if (!failures.isEmpty()) status += "\n" + failures.get(0);
+        note.setText(status);
+        note.setOnClickListener(showDetails ? view -> new AlertDialog.Builder(this)
+            .setTitle("来源搜索状态")
+            .setItems(failures.toArray(new String[0]), null)
+            .setPositiveButton("关闭", null).show() : null);
+        note.setClickable(showDetails);
         results.removeAllViews();
         for (MusicSources.Track item : tracks) {
             LinearLayout entry = row();

@@ -1,6 +1,7 @@
 package local.musicdl.player;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,6 +20,21 @@ final class AudioTransfer {
             throws IOException {
         IOException last = new IOException("这个来源没有可用的音频链接。");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(85);
+        if (media.cached != null) {
+            try (InputStream in = new FileInputStream(media.cached); OutputStream out = new FileOutputStream(file)) {
+                byte[] buffer = new byte[64 * 1024];
+                int count;
+                while ((count = in.read(buffer)) != -1) {
+                    check(cancelled, deadline);
+                    out.write(buffer, 0, count);
+                }
+                validation.check();
+                return;
+            } catch (IOException error) {
+                check(cancelled, deadline);
+                last = media.cached.exists() ? error : new IOException("音频缓存已清理，请重新搜索后再试。", error);
+            }
+        }
         for (String url : media.urls) {
             check(cancelled, deadline);
             try {

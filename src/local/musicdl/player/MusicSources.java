@@ -3,6 +3,7 @@ package local.musicdl.player;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -33,7 +34,7 @@ final class MusicSources {
     enum Source {
         BILI("哔哩哔哩", "https://www.bilibili.com/"),
         KUGOU("酷狗音乐", "https://www.kugou.com/"),
-        KUWO("酷我音乐", "https://www.kuwo.cn/"), DESKTOP("电脑来源", "");
+        KUWO("酷我音乐", "https://www.kuwo.cn/"), DESKTOP("电脑来源", ""), PHONE("手机来源", "");
         final String label;
         final String referer;
         Source(String label, String referer) { this.label = label; this.referer = referer; }
@@ -49,6 +50,8 @@ final class MusicSources {
         final long cid;
         final boolean kugouPaid;
         final String bridge, label, link;
+        final Media phoneMedia;
+        final String phoneError;
         Track(Source source, String id, String title, String artist, int seconds) {
             this(source, id, title, artist, seconds, "", source.label, "");
         }
@@ -64,19 +67,28 @@ final class MusicSources {
         }
         private Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link,
                       int part, long cid, boolean kugouPaid) {
+            this(source, id, title, artist, seconds, bridge, label, link, part, cid, kugouPaid, null, "");
+        }
+        Track(String id, String title, String artist, int seconds, String label, String link, Media phoneMedia, String phoneError) {
+            this(Source.PHONE, id, title, artist, seconds, "", label, link, 1, 0, false, phoneMedia, phoneError);
+        }
+        private Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link,
+                      int part, long cid, boolean kugouPaid, Media phoneMedia, String phoneError) {
             this.source = source; this.id = id; this.title = title; this.artist = artist; this.seconds = seconds;
             this.bridge = bridge; this.label = label; this.link = link;
             this.part = part; this.cid = cid;
             this.kugouPaid = kugouPaid;
+            this.phoneMedia = phoneMedia; this.phoneError = phoneError;
         }
         String key() { return source.name() + ":" + id + (part > 1 ? ":p" + part : ""); }
         String byline() {
             return label + (artist.isEmpty() ? "" : " · " + (source == Source.BILI ? "UP 主 " : "") + artist)
                 + (part > 1 ? " · P" + part : "") + (seconds > 0 ? " · " + clock(seconds) : "")
+                + (source == Source.DESKTOP ? " · 电脑" : "")
                 + (kugouPaid ? " · 酷狗标注付费" : "");
         }
         String page() {
-            if (source == Source.DESKTOP) return link;
+            if (source == Source.DESKTOP || source == Source.PHONE) return link;
             if (source == Source.BILI) return source.referer + "video/" + id + "/" + (part > 1 ? "?p=" + part : "");
             if (source == Source.KUWO) return source.referer + "play_detail/" + id;
             return "https://www.kugou.com/song/#hash=" + id;
@@ -89,8 +101,15 @@ final class MusicSources {
         final String mime;
         final String extension;
         final int seconds;
+        final File cached;
+        final boolean hls;
         Media(List<String> urls, Map<String, String> headers, String mime, String extension, int seconds) {
+            this(urls, headers, mime, extension, seconds, null, false);
+        }
+        Media(List<String> urls, Map<String, String> headers, String mime, String extension, int seconds, File cached, boolean hls) {
             this.urls = urls; this.headers = headers; this.mime = mime; this.extension = extension; this.seconds = seconds;
+            this.cached = cached;
+            this.hls = hls;
         }
     }
 
@@ -203,6 +222,10 @@ final class MusicSources {
 
     static Media resolve(Track track) throws Exception {
         if (track.source == Source.DESKTOP) return DesktopSources.resolve(track);
+        if (track.source == Source.PHONE) {
+            if (track.phoneMedia == null) throw new IOException(track.phoneError);
+            return track.phoneMedia;
+        }
         if (track.source == Source.BILI) return resolveBili(track);
         Map<String, String> headers = headers(track.page());
         List<String> urls = new ArrayList<>();
