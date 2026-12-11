@@ -6,7 +6,6 @@ import android.app.AlertDialog;
 import android.app.RecoverableSecurityException;
 import android.content.ComponentName;
 import android.content.ContentUris;
-import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentSender;
@@ -23,6 +22,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -39,10 +39,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
-import java.io.File;
-import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
@@ -66,10 +63,11 @@ public class MainActivity extends Activity {
     private static final int NIGHT = Color.rgb(39,30,66);
     private static final int LIGHT = Color.rgb(223,213,245);
     private static final Uri AUDIO = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-    private static final String SAVED_FOLDER = "Music/musicdl/";
     private static final int PERMISSION = 15;
     private static final int DELETE_MEDIA = 16;
     private static final int DELETE_MEDIA_LEGACY = 17;
+    private static final int CHOOSE_DOWNLOAD_FOLDER = 18;
+    private static final int FOLDER_ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
 
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService searchWorkers = Executors.newFixedThreadPool(5);
@@ -107,6 +105,7 @@ public class MainActivity extends Activity {
     private String localError;
     private MusicSources.Track selected;
     private MusicSources.Track playable;
+    private MusicSources.Track downloadAfterFolderChoice;
     private PreviewAudio preparedAudio;
 
     private LinearLayout root;
@@ -378,7 +377,8 @@ public class MainActivity extends Activity {
             sourceChoice = button("", false, this::showSources);
             updateSourceButton();
             sources.addView(sourceChoice, weighted(1));
-            sources.addView(button("电脑连接", false, this::showConnection));
+            sources.addView(button("电脑连接", false, this::showConnection), weighted(1));
+            sources.addView(button("下载位置", false, () -> chooseDownloadLocation(null)), weighted(1));
             panel.addView(sources);
             body.addView(panel);
             note = hint();
@@ -591,6 +591,46 @@ public class MainActivity extends Activity {
     }
 
     private void download(MusicSources.Track track) {
+        if (DownloadLocation.chosen(this)) download(track, DownloadLocation.current(this));
+        else chooseDownloadLocation(track);
+    }
+
+    private void chooseDownloadLocation(MusicSources.Track track) {
+        DownloadLocation current = DownloadLocation.current(this);
+        String folder = current.folder == null ? "选择其他文件夹…" : "自选文件夹 · " + current.name + "（更换）";
+        String[] options = {"默认音乐文件夹 · " + DownloadLocation.MUSIC.name, "系统下载文件夹 · Download/", folder};
+        int selection = current == DownloadLocation.MUSIC ? 0 : current == DownloadLocation.DOWNLOADS ? 1 : 2;
+        new AlertDialog.Builder(this).setTitle("下载位置")
+            .setSingleChoiceItems(options, selection, (dialog, which) -> {
+                dialog.dismiss();
+                switch (which) {
+                    case 0: setDownloadLocation(DownloadLocation.MUSIC, track); break;
+                    case 1: setDownloadLocation(DownloadLocation.DOWNLOADS, track); break;
+                    default: openDownloadFolder(current, track);
+                }
+            }).setNegativeButton("取消", null).show();
+    }
+
+    private void setDownloadLocation(DownloadLocation location, MusicSources.Track track) {
+        location.remember(this);
+        if (track != null) download(track, location);
+        else toast("下载位置已设为 " + location.name);
+    }
+
+    private void openDownloadFolder(DownloadLocation current, MusicSources.Track track) {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        picker.addFlags(FOLDER_ACCESS | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        if (current.folder != null) {
+            Uri folder = current.folder;
+            picker.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                DocumentsContract.buildDocumentUriUsingTree(folder, DocumentsContract.getTreeDocumentId(folder)));
+        }
+        downloadAfterFolderChoice = track;
+        try { startActivityForResult(picker, CHOOSE_DOWNLOAD_FOLDER); }
+        catch (RuntimeException error) { downloadAfterFolderChoice = null; toast("手机无法打开文件夹选择器。"); }
+    }
+
+    private void download(MusicSources.Track track, DownloadLocation location) {
         String key = key(track);
         if (!saving.add(key)) return;
         PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected))
@@ -600,14 +640,18 @@ public class MainActivity extends Activity {
         workers.execute(() -> {
             PreviewAudio audio = cached;
             try {
-                String existing = existingDownload(key);
-                if (existing == null && audio == null)
-                    audio = PreviewAudio.load(track, getCacheDir(), () -> false);
-                String filename = existing == null ? "已下载 " + publish(audio.file, track, audio.media, key) : existing;
+                String message;
+                if (location.alreadySaved(this, track)) message = "这个位置已下载这首歌。";
+                else {
+                    if (audio == null) audio = PreviewAudio.load(track, getCacheDir(), () -> false);
+                    message = "已保存到 " + location.name + " · " + location.save(this, track, audio);
+                }
                 onMain(() -> {
                     saving.remove(key);
-                    toast(filename);
-                    if (localPage && permitted()) loadLibrary(); else renderSearch();
+                    toast(message);
+                    if (localPage) {
+                        if (permitted()) loadLibrary();
+                    } else renderSearch();
                 });
             } catch (Exception error) {
                 onMain(() -> {
@@ -617,48 +661,6 @@ public class MainActivity extends Activity {
                 });
             } finally { if (audio != null) audio.release(); }
         });
-    }
-
-    private String existingDownload(String key) {
-        android.content.SharedPreferences saved = getSharedPreferences("downloads", MODE_PRIVATE);
-        String known = saved.getString(key, "");
-        if (!known.isEmpty()) {
-            try (android.os.ParcelFileDescriptor handle = getContentResolver().openFileDescriptor(Uri.parse(known), "r")) {
-                if (handle != null) return "这首歌已经下载。";
-            } catch (IOException | SecurityException ignored) {}
-        }
-        return null;
-    }
-
-    private String publish(File file, MusicSources.Track track, MusicSources.Media media, String key) throws IOException {
-        String title = track.title.replaceAll("[<>:\"/\\\\|?*\\p{Cntrl}]", "_").trim();
-        String filename = (title.isEmpty() ? "歌曲" : title.substring(0, Math.min(title.length(), 95))) + media.extension;
-        ContentValues values = new ContentValues();
-        values.put(MediaStore.Audio.Media.DISPLAY_NAME, filename);
-        values.put(MediaStore.Audio.Media.MIME_TYPE, media.mime);
-        values.put(MediaStore.Audio.Media.RELATIVE_PATH, SAVED_FOLDER);
-        values.put(MediaStore.Audio.Media.IS_PENDING, 1);
-        Uri uri = getContentResolver().insert(AUDIO, values);
-        if (uri == null) throw new IOException("手机存储无法创建文件。");
-        try {
-            try (OutputStream output = getContentResolver().openOutputStream(uri, "w");
-                 InputStream input = new java.io.FileInputStream(file)) {
-                if (output == null) throw new IOException("手机存储无法写入文件。");
-                byte[] bytes = new byte[128 * 1024];
-                int count;
-                while ((count = input.read(bytes)) != -1) output.write(bytes, 0, count);
-            }
-            ContentValues ready = new ContentValues();
-            ready.put(MediaStore.Audio.Media.IS_PENDING, 0);
-            getContentResolver().update(uri, ready, null, null);
-            getSharedPreferences("downloads", MODE_PRIVATE).edit().putString(key, uri.toString()).apply();
-            android.content.SharedPreferences speeds = getSharedPreferences("track-speeds", MODE_PRIVATE);
-            if (speeds.contains(key)) speeds.edit().putFloat("local:" + uri, speeds.getFloat(key, 1f)).apply();
-            return filename;
-        } catch (IOException | RuntimeException error) {
-            getContentResolver().delete(uri, null, null);
-            throw error;
-        }
     }
 
     private void loadLibrary() {
@@ -877,7 +879,23 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == DELETE_MEDIA && !pendingDeletion.isEmpty()) {
+        if (requestCode == CHOOSE_DOWNLOAD_FOLDER) {
+            MusicSources.Track track = downloadAfterFolderChoice;
+            downloadAfterFolderChoice = null;
+            if (resultCode != RESULT_OK || data == null) return;
+            Uri folder = data.getData();
+            int access = data.getFlags() & FOLDER_ACCESS;
+            if (folder == null || !DocumentsContract.isTreeUri(folder) || access != FOLDER_ACCESS) {
+                toast("这个文件夹没有授予读写权限。");
+                return;
+            }
+            try {
+                getContentResolver().takePersistableUriPermission(folder, access);
+                setDownloadLocation(DownloadLocation.custom(getContentResolver(), folder), track);
+            } catch (RuntimeException error) {
+                toast("无法保存这个文件夹的访问权限，请重新选择。");
+            }
+        } else if (requestCode == DELETE_MEDIA && !pendingDeletion.isEmpty()) {
             if (resultCode == RESULT_OK) {
                 for (Uri uri : pendingDeletion) deletedLocal.add(uri.toString());
             }
