@@ -70,13 +70,13 @@ import local.musicdl.player.MusicIcon.Shape;
 public class MainActivity extends Activity {
     private enum Page { SEARCH, LIBRARY, PLAYLISTS }
 
-    private static final int PAPER = 0xfff9f7f3;
-    private static final int INK = 0xff24211e;
-    private static final int MUTED = 0xff6b6159;
-    private static final int ACCENT = 0xffad402d;
-    private static final int PALE = 0xfff0ebe5;
-    private static final int TINT = 0xfff5e6de;
-    private static final int RULE = 0xffe8e1d8;
+    private static final int PAPER = 0xfff7f5fb;
+    private static final int INK = 0xff1f1931;
+    private static final int MUTED = 0xff625873;
+    private static final int ACCENT = 0xff6746ce;
+    private static final int PALE = 0xffefeaf6;
+    private static final int TINT = 0xffeee8fc;
+    private static final int RULE = 0xffe6dff1;
     private static final Uri AUDIO = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
     private static final int PERMISSION = 15;
     private static final int DELETE_MEDIA = 16;
@@ -1636,7 +1636,7 @@ public class MainActivity extends Activity {
     }
 
     private RippleDrawable touchBackground(int color, int radius) {
-        int ripple = color == ACCENT ? 0x32ffffff : 0x1fad402d;
+        int ripple = color == ACCENT ? 0x32ffffff : (ACCENT & 0x00ffffff) | 0x1f000000;
         return new RippleDrawable(ColorStateList.valueOf(ripple), round(color, radius), round(Color.WHITE, radius));
     }
 

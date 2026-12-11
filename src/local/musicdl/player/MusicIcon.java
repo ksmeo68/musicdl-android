@@ -101,16 +101,16 @@ final class MusicIcon extends Drawable {
 
     private void disc(Canvas canvas) {
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xff292521);
+        paint.setColor(0xff272142);
         canvas.drawCircle(12, 12, 8.6f, paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(.1f);
-        paint.setColor(0xff5d5248);
+        paint.setColor(0xff5c4f77);
         for (float radius = 4.1f; radius < 8.3f; radius += .51f) canvas.drawCircle(12, 12, radius, paint);
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(tint);
         canvas.drawCircle(12, 12, 3.55f, paint);
-        paint.setColor(0xfff8eee7);
+        paint.setColor(0xffeee8fc);
         canvas.drawCircle(12, 12, .51f, paint);
     }
 
