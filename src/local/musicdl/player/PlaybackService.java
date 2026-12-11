@@ -119,10 +119,10 @@ public class PlaybackService extends Service {
 
     void pauseForPreview() { pause(); }
 
-    void playPreview(MusicSources.Track track, File file) {
+    void playPreview(MusicSources.Track track, File file, String subtitle) {
         queue = Collections.emptyList();
         order.reset(0, -1);
-        startItem(new Item("", track.title, track.byline(), track.key()), file);
+        startItem(new Item("", track.title, subtitle, track.key()), file);
     }
 
     private void startItem(Item item, File preview) {

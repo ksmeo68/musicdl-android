@@ -131,8 +131,10 @@ public class MainActivity extends Activity {
     private ScrollView contentScroll;
     private ScrollView playerScreen;
     private LinearLayout brandBar;
+    private LinearLayout stickyBar;
     private LinearLayout navigation;
     private LinearLayout compactPlayer;
+    private boolean stickyReady;
     private LinearLayout body;
     private LinearLayout results;
     private TextView note;
@@ -275,11 +277,38 @@ public class MainActivity extends Activity {
         stage.addView(playerScreen, new FrameLayout.LayoutParams(-1, -1));
         root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
 
+        stickyBar = column();
+        stickyBar.setBackgroundColor(PAPER);
+        stickyBar.setVisibility(View.GONE);
+        root.addView(stickyBar, new LinearLayout.LayoutParams(-1, -2));
+
         buildCompactPlayer();
         buildNavigation();
         setPlayerExpanded(playerExpanded);
         refreshPlayer();
         show(Page.SEARCH);
+    }
+
+    private void clearSticky() {
+        stickyReady = false;
+        stickyBar.removeAllViews();
+        updatePlayerVisibility();
+    }
+
+    private void showSticky(View content) {
+        stickyBar.removeAllViews();
+        if (content == null) {
+            stickyReady = false;
+        } else {
+            if (content.getParent() instanceof ViewGroup) ((ViewGroup) content.getParent()).removeView(content);
+            stickyBar.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+            LinearLayout panel = column();
+            panel.setPadding(dp(20), dp(8), dp(20), dp(8));
+            panel.addView(content, new LinearLayout.LayoutParams(-1, -2));
+            stickyBar.addView(panel, new LinearLayout.LayoutParams(-1, -2));
+            stickyReady = true;
+        }
+        updatePlayerVisibility();
     }
 
     private void buildNavigation() {
@@ -464,6 +493,7 @@ public class MainActivity extends Activity {
         int dock = playerExpanded || keyboardVisible ? View.GONE : View.VISIBLE;
         compactPlayer.setVisibility(dock);
         navigation.setVisibility(dock);
+        stickyBar.setVisibility(stickyReady && dock == View.VISIBLE ? View.VISIBLE : View.GONE);
         playerScreen.setVisibility(playerExpanded ? View.VISIBLE : View.GONE);
     }
 
@@ -482,6 +512,7 @@ public class MainActivity extends Activity {
         styleTab(localTab, Shape.FOLDER, page == Page.LIBRARY);
         styleTab(playlistTab, Shape.PLAYLIST, page == Page.PLAYLISTS);
         body.removeAllViews();
+        clearSticky();
         contentScroll.scrollTo(0, 0);
         if (page == Page.PLAYLISTS) {
             renderPlaylistPage();
@@ -495,7 +526,6 @@ public class MainActivity extends Activity {
             modes.addView(allMusic, weighted(1));
             body.addView(modes);
             localActions = row();
-            localActions.setVisibility(View.GONE);
             selectionCount = text("", 13, INK, true);
             localActions.addView(selectionCount, weighted(1));
             cancelSelection = button("取消选择", false, () -> { selectedLocal.clear(); renderLocal(); });
@@ -506,9 +536,6 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams deleteLayout = new LinearLayout.LayoutParams(-2, -2);
             deleteLayout.leftMargin = dp(5);
             localActions.addView(deleteSelected, deleteLayout);
-            LinearLayout.LayoutParams selectionLayout = new LinearLayout.LayoutParams(-1, -2);
-            selectionLayout.topMargin = dp(6);
-            body.addView(localActions, selectionLayout);
             note = hint();
             body.addView(note);
             results = column();
@@ -562,9 +589,9 @@ public class MainActivity extends Activity {
             sourceMargin.topMargin = dp(9);
             body.addView(sources, sourceMargin);
             note = hint();
-            body.addView(note);
             results = column();
             body.addView(results);
+            showSticky(note);
             renderSearch();
         }
     }
@@ -816,8 +843,9 @@ public class MainActivity extends Activity {
                     preparedAudio = audio;
                     try {
                         startService(new Intent(this, PlaybackService.class));
-                        service.playPreview(track, audio.file);
-                        searchHint = "音频已取得，正在打开播放器…";
+                        String subtitle = track.byline() + (audio.media.preview ? " · 试听片段" : "");
+                        service.playPreview(track, audio.file, subtitle);
+                        searchHint = audio.media.preview ? "酷狗只返回了试听片段，完整歌曲需要付费。" : "音频已取得，正在打开播放器…";
                     } catch (RuntimeException error) {
                         preparedAudio = null;
                         audio.release();
@@ -875,7 +903,7 @@ public class MainActivity extends Activity {
     private void download(MusicSources.Track track, Set<String> destinations) {
         String key = key(track);
         if (!saving.add(key)) return;
-        PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected))
+        PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected)) && !preparedAudio.media.preview
             ? preparedAudio : null;
         if (cached != null) cached.retain();
         String sourceBridge = desktopToken;
@@ -885,7 +913,7 @@ public class MainActivity extends Activity {
             try {
                 PlaybackService.Item saved = SongDownloads.existing(this, track);
                 if (saved == null) {
-                    if (audio == null) audio = PreviewAudio.load(track, getCacheDir(), () -> false, sourceBridge);
+                    if (audio == null) audio = PreviewAudio.loadFull(track, getCacheDir(), () -> false, sourceBridge);
                     saved = SongDownloads.save(this, track, audio);
                 }
                 PlaybackService.Item song = saved;
@@ -1231,11 +1259,11 @@ public class MainActivity extends Activity {
         boolean all = localFolder.isEmpty();
         boolean choosing = !selectedLocal.isEmpty();
         boolean deleting = !pendingDeletion.isEmpty();
-        localActions.setVisibility(choosing ? View.VISIBLE : View.GONE);
         selectionCount.setText("已选 " + selectedLocal.size() + " 首");
         deleteSelected.setEnabled(!deleting);
         cancelSelection.setEnabled(!deleting);
         addSelectedToPlaylist.setEnabled(!deleting);
+        showSticky(choosing ? localActions : null);
         style(folderChoice, !all);
         style(allMusic, all);
         List<PlaybackService.Item> items = all ? allLocalTracks

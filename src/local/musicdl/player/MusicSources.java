@@ -103,13 +103,22 @@ final class MusicSources {
         final int seconds;
         final File cached;
         final boolean hls;
+        final boolean preview;
         Media(List<String> urls, Map<String, String> headers, String mime, String extension, int seconds) {
-            this(urls, headers, mime, extension, seconds, null, false);
+            this(urls, headers, mime, extension, seconds, null, false, false);
         }
         Media(List<String> urls, Map<String, String> headers, String mime, String extension, int seconds, File cached, boolean hls) {
+            this(urls, headers, mime, extension, seconds, cached, hls, false);
+        }
+        Media(List<String> urls, Map<String, String> headers, String mime, String extension, int seconds, boolean preview) {
+            this(urls, headers, mime, extension, seconds, null, false, preview);
+        }
+        private Media(List<String> urls, Map<String, String> headers, String mime, String extension, int seconds,
+                      File cached, boolean hls, boolean preview) {
             this.urls = urls; this.headers = headers; this.mime = mime; this.extension = extension; this.seconds = seconds;
             this.cached = cached;
             this.hls = hls;
+            this.preview = preview;
         }
     }
 
@@ -194,22 +203,53 @@ final class MusicSources {
         Map<String, String> headers = headers(Source.KUGOU.referer);
         headers.put("User-Agent", KUGOU_UA);
         headers.put("Accept", "application/json, */*");
-        JSONArray web = null;
-        IOException webError = null;
+        // The web catalog currently answers with an empty list. The mobile catalog still returns songs.
+        IOException mobileError = null;
         try {
-            web = kugouCatalog("https://songsearch.kugou.com/song_search_v2" + query + "&platform=WebFilter",
+            JSONArray mobile = kugouCatalog("https://mobileservice.kugou.com/api/v3/search/song" + query, headers, "info");
+            if (mobile.length() > 0) return mobile;
+        } catch (IOException error) {
+            mobileError = error;
+        }
+        try {
+            JSONArray web = kugouCatalog("https://songsearch.kugou.com/song_search_v2" + query + "&platform=WebFilter",
                 headers, "lists");
             if (web.length() > 0) return web;
         } catch (IOException error) {
-            webError = error;
-        }
-        try {
-            return kugouCatalog("https://mobileservice.kugou.com/api/v3/search/song" + query, headers, "info");
-        } catch (IOException error) {
-            if (web != null) return web;
-            if (webError != null) error.addSuppressed(webError);
+            if (mobileError != null) error.addSuppressed(mobileError);
             throw new IOException("酷狗两条搜索线路都未返回有效结果，请稍后再试。", error);
         }
+        if (mobileError != null) throw new IOException("酷狗两条搜索线路都未返回有效结果，请稍后再试。", mobileError);
+        return new JSONArray();
+    }
+
+    static Media kugouPreview(Track track) throws Exception {
+        Map<String, String> headers = headers("https://m.kugou.com/");
+        headers.put("User-Agent", KUGOU_UA);
+        JSONObject info = getJson("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=" + track.id, headers);
+        String clip = object(object(info, "trans_param"), "hash_offset").optString("clip_hash", "");
+        if (!clip.matches("[a-fA-F0-9]{32}")) throw new IOException("酷狗没有提供这首歌的试听片段。");
+        headers.put("Referer", track.page());
+        Media media = kugouTracker(clip, headers, 0, true);
+        if (media == null) throw new IOException("酷狗试听片段暂时取不到。");
+        return media;
+    }
+
+    private static Media kugouTracker(String hash, Map<String, String> headers, int fallbackSeconds, boolean preview)
+            throws Exception {
+        String key = md5(hash + "kgcloudv2");
+        String behavior = preview ? "play" : "download";
+        String command = preview ? "23" : "21";
+        JSONObject result = getJson("https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=" + behavior
+            + "&pid=1&cmd=" + command + "&appid=1001&hash=" + hash + "&key=" + key, headers);
+        List<String> urls = new ArrayList<>();
+        for (String field : Arrays.asList("url", "backup_url", "backupUrl", "mp3Url", "backupMp3Url"))
+            addUrls(urls, result.opt(field));
+        if (urls.isEmpty()) return null;
+        int reported = result.optInt("timeLength", fallbackSeconds);
+        int seconds = reported > 20000 ? reported / 1000 : reported;
+        if (seconds <= 0) seconds = fallbackSeconds;
+        return new Media(Collections.unmodifiableList(urls), headers, "audio/mpeg", ".mp3", seconds, preview);
     }
 
     private static JSONArray kugouCatalog(String url, Map<String, String> headers, String field) throws Exception {
@@ -235,14 +275,11 @@ final class MusicSources {
         switch (track.source) {
             case KUGOU:
                 headers.put("User-Agent", KUGOU_UA);
-                String key = md5(track.id + "kgcloudv2");
-                JSONObject result = getJson("https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=download"
-                    + "&pid=1&cmd=21&appid=1001&hash=" + track.id + "&key=" + key, headers);
-                for (String field : Arrays.asList("url", "backup_url", "backupUrl", "mp3Url", "backupMp3Url"))
-                    addUrls(urls, result.opt(field));
-                if (urls.isEmpty() && track.kugouPaid)
-                    throw new IOException("酷狗将这个版本标为付费，本应用未取得可播放音频。可以点「来源」到酷狗查看。");
-                break;
+                Media full = kugouTracker(track.id, headers, seconds, false);
+                if (full == null && track.kugouPaid)
+                    throw new IOException("酷狗将这个版本标为付费，手机直连没有完整音频。");
+                if (full == null) break;
+                return full;
             default:
                 String answer = read("https://antiserver.kuwo.cn/anti.s?type=convert_url&rid="
                     + track.id + "&format=mp3&response=url", headers).trim();
