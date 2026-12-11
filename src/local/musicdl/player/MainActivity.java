@@ -72,6 +72,7 @@ public class MainActivity extends Activity {
     private static final int PERMISSION = 15;
     private static final int DELETE_MEDIA = 16;
     private static final int DELETE_MEDIA_LEGACY = 17;
+    private static final int RECOGNIZE_PERMISSION = 18;
 
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService searchWorkers = Executors.newFixedThreadPool(5);
@@ -100,6 +101,8 @@ public class MainActivity extends Activity {
     private boolean loadingLibrary;
     private boolean refreshLibraryAgain;
     private volatile int searchRequest;
+    private volatile int recognitionRequest;
+    private AlertDialog recognitionDialog;
     private final Set<String> extraEnabled = new HashSet<>();
     private List<DesktopSources.Option> extraSources = new ArrayList<>();
     private String desktopToken = "";
@@ -209,6 +212,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onStop() {
         visible = false;
+        if (recognitionDialog != null) recognitionDialog.dismiss();
         super.onStop();
     }
 
@@ -405,7 +409,8 @@ public class MainActivity extends Activity {
             sourceChoice = button("", false, this::showSources);
             updateSourceButton();
             sources.addView(sourceChoice, weighted(1));
-            sources.addView(button("电脑连接", false, this::showConnection));
+            sources.addView(button("电脑连接", false, this::showConnection), weighted(1));
+            sources.addView(button("听歌识曲", false, this::recognizeSong), weighted(1));
             panel.addView(sources);
             body.addView(panel);
             note = hint();
@@ -455,8 +460,58 @@ public class MainActivity extends Activity {
         checkDesktop();
         new AlertDialog.Builder(this).setTitle("使用电脑上的 musicdl")
             .setMessage((desktopConnected ? "当前已通过 USB 连接电脑。" : "当前还未连接电脑。")
-                + "\n手机接上 USB 后，在电脑运行「连接手机音乐来源」。连接只走 USB，本地音乐和三个手机直连来源可独立使用。")
+                + "\n手机接上 USB 后，在电脑运行「连接手机音乐来源」。酷狗手机直连失败时，应用可以用电脑上的上游 musicdl 再试。")
             .setPositiveButton("知道了", null).show();
+    }
+
+    private void recognizeSong() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, RECOGNIZE_PERMISSION);
+            return;
+        }
+        if (recognitionDialog != null) return;
+        if (service != null) service.pauseForPreview();
+        int request = ++recognitionRequest;
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("正在听歌")
+            .setMessage("请靠近正在播放音乐的设备。应用会录音约 9 秒，并把音频指纹发送给 Shazam 查询。")
+            .setNegativeButton("取消", null).create();
+        recognitionDialog = dialog;
+        dialog.setOnDismissListener(window -> {
+            if (recognitionDialog == dialog) {
+                recognitionDialog = null;
+                recognitionRequest++;
+            }
+        });
+        dialog.show();
+        workers.execute(() -> {
+            try {
+                SongRecognition.Match found = SongRecognition.listen(() -> request != recognitionRequest,
+                    () -> onMain(() -> {
+                        if (request == recognitionRequest) dialog.setMessage("录音完成，正在识别歌曲…");
+                    }));
+                onMain(() -> {
+                    if (request != recognitionRequest) return;
+                    dialog.dismiss();
+                    if (found == null) {
+                        toast("这段声音没有识别出歌曲，可以靠近音源再试。");
+                        return;
+                    }
+                    new AlertDialog.Builder(this).setTitle(found.title)
+                        .setMessage(found.artist.isEmpty() ? "识别到这首歌曲。" : found.artist)
+                        .setPositiveButton("搜这首", (window, which) -> {
+                            query = found.artist.isEmpty() ? found.title : found.title + " " + found.artist;
+                            show(Page.SEARCH);
+                            search(query);
+                        }).setNegativeButton("关闭", null).show();
+                });
+            } catch (Exception error) {
+                onMain(() -> {
+                    if (request != recognitionRequest) return;
+                    dialog.dismiss();
+                    toast("识曲失败 · " + message(error));
+                });
+            }
+        });
     }
 
     private void showSources() {
@@ -582,12 +637,13 @@ public class MainActivity extends Activity {
         if (preparedAudio != null) { preparedAudio.release(); preparedAudio = null; }
         if (service != null) service.pauseForPreview();
         int request = ++previewRequest;
+        String sourceBridge = desktopToken;
         searchHint = "正在获取试听音频 · " + track.title;
         renderSearch();
         workers.execute(() -> {
             try {
                 if (request != previewRequest) return;
-                PreviewAudio audio = PreviewAudio.load(track, getCacheDir(), () -> request != previewRequest);
+                PreviewAudio audio = PreviewAudio.load(track, getCacheDir(), () -> request != previewRequest, sourceBridge);
                 main.post(() -> {
                     if (dead || request != previewRequest) { audio.release(); return; }
                     if (!visible || service == null) {
@@ -661,13 +717,14 @@ public class MainActivity extends Activity {
         PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected))
             ? preparedAudio : null;
         if (cached != null) cached.retain();
+        String sourceBridge = desktopToken;
         if (page == Page.SEARCH) renderSearch();
         workers.execute(() -> {
             PreviewAudio audio = cached;
             try {
                 PlaybackService.Item saved = SongDownloads.existing(this, track);
                 if (saved == null) {
-                    if (audio == null) audio = PreviewAudio.load(track, getCacheDir(), () -> false);
+                    if (audio == null) audio = PreviewAudio.load(track, getCacheDir(), () -> false, sourceBridge);
                     saved = SongDownloads.save(this, track, audio);
                 }
                 PlaybackService.Item song = saved;
@@ -853,6 +910,10 @@ public class MainActivity extends Activity {
             LinearLayout entry = row();
             entry.setPadding(0, 0, dp(8), 0);
             entry.setBackground(round(Color.WHITE, 13));
+            TextView number = text(Integer.toString(i + 1), 13, MUTED, false);
+            number.setGravity(Gravity.CENTER);
+            number.setContentDescription("第 " + (i + 1) + " 首");
+            entry.addView(number, new LinearLayout.LayoutParams(dp(38), -2));
             LinearLayout name = card(song.title, song.subtitle);
             name.setBackground(null);
             name.setFocusable(true);
@@ -1143,6 +1204,7 @@ public class MainActivity extends Activity {
         deletedLocal.clear();
         deletionIndex = 0;
         if (page == Page.LIBRARY) renderLocal();
+        if (page == Page.PLAYLISTS) renderPlaylistPage();
         if (count > 0 && hasLibraryView() && permitted()) loadLibrary();
     }
 
@@ -1333,6 +1395,10 @@ public class MainActivity extends Activity {
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] result) {
         super.onRequestPermissionsResult(code, names, result);
         if (code == PERMISSION && hasLibraryView()) show(page);
+        if (code == RECOGNIZE_PERMISSION) {
+            if (result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED) recognizeSong();
+            else toast("听歌识曲需要麦克风权限。");
+        }
     }
 
     private String message(Exception error) {

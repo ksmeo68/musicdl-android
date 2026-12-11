@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT.parent / "musicdl_outputs" / "图形界面"
 RUNTIME = Path(os.environ.get("LOCALAPPDATA", tempfile.gettempdir())) / "musicdl-finder"
 STATE = RUNTIME / "server.json"
-UI_VERSION = 3
+UI_VERSION = 4
+KUGOU_ACCOUNT = RUNTIME / "kugou-cookies.json"
 SOURCES = {
     "kugou": ("酷狗音乐", "KugouMusicClient"),
     "kuwo": ("酷我音乐", "KuwoMusicClient"),
@@ -126,6 +127,31 @@ def client_for(source):
                    "max_retries": 1, "auto_set_proxies": False},
         },
     ).music_clients[name]
+
+
+def resolve_kugou(provider, raw):
+    cookies = None
+    if KUGOU_ACCOUNT.is_file():
+        try:
+            cookies = json.loads(KUGOU_ACCOUNT.read_text(encoding="utf-8-sig"))
+            if not isinstance(cookies, dict) or not cookies.get("token") or not cookies.get("userid"):
+                raise ValueError("incomplete account data")
+        except (OSError, ValueError) as error:
+            raise FinderError("电脑端酷狗登录文件无效，请检查自己的会员登录信息。") from error
+    official = {"timeout": (5, 10)}
+    if cookies:
+        official["cookies"] = cookies
+    song = None
+    with suppress(Exception):
+        song = provider._parsewithofficialapiv1(dict(raw), request_overrides=official)
+    if getattr(song, "with_valid_download_url", False):
+        return song
+    if not cookies:
+        with suppress(Exception):
+            song = provider._parsewiththirdpartapis(dict(raw), {})
+        if getattr(song, "with_valid_download_url", False):
+            return song
+    raise FinderError("电脑端已尝试从上游 musicdl 获取这个酷狗版本，暂时没有拿到可用的完整音频。")
 
 
 def search_library_source(source, query):
@@ -228,8 +254,10 @@ def media_locations(row, raw):
             urls.extend(stream.get("backupUrl") or stream.get("backup_url") or [])
         return urls, dict(headers(source), Referer=row["url"]), seconds(pages[0].get("duration"))
     provider = client_for(source)
-    options = {"timeout": (5, 11)}
-    track = provider._parsewithofficialapiv1(dict(raw), request_overrides=options)
+    if source == "kugou":
+        track = resolve_kugou(provider, raw)
+    else:
+        track = provider._parsewithofficialapiv1(dict(raw), request_overrides={"timeout": (5, 11)})
     if not getattr(track, "with_valid_download_url", False):
         return [], headers(source), row["seconds"]
     return [track.download_url], getattr(track, "default_download_headers", None) or provider.default_download_headers, row["seconds"]
@@ -279,6 +307,23 @@ class Library:
             while len(self.rows) > 1400:
                 self.rows.popitem(last=False)
         return [row for row, _ in matches]
+
+    def prepare_kugou(self, song_hash, title, artist, duration):
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", song_hash) or not 0 <= duration <= 20000:
+            raise FinderError("酷狗歌曲标识无效。")
+        song_hash = song_hash.upper()
+        key = sha256(f"kugou:{song_hash}".encode()).hexdigest()[:24]
+        title = clean(title)[:150] or "酷狗歌曲"
+        artist = clean(artist)[:150]
+        row = {"id": key, "title": title, "artist": artist, "seconds": duration, "source": "kugou"}
+        raw = {"FileHash": song_hash, "SongName": title, "SingerName": artist, "Duration": duration}
+        with self.lock:
+            self.rows.setdefault(key, (row, raw, threading.Lock()))
+            self.rows.move_to_end(key)
+            while len(self.rows) > 1400:
+                self.rows.popitem(last=False)
+        _, _, measured = self.prepare(key)
+        return {"id": key, "seconds": round(measured, 1)}
 
     def prepare(self, key):
         with self.lock:
@@ -410,6 +455,11 @@ class Handler(BaseHTTPRequestHandler):
             elif method == "POST" and route == "/api/prepare":
                 _, _, duration = library.prepare(value("id"))
                 self.json({"seconds": round(duration, 1)})
+            elif method == "POST" and route == "/api/kugou":
+                duration = value("seconds")
+                if not re.fullmatch(r"[0-9]{1,5}", duration):
+                    raise FinderError("酷狗歌曲时长无效。")
+                self.json(library.prepare_kugou(value("hash"), value("title"), value("artist"), int(duration)))
             elif method == "GET" and route == "/api/audio":
                 _, path, _ = library.prepare(value("id"))
                 self.send_audio(path)

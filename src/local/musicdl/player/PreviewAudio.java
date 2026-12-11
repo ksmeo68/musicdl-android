@@ -31,7 +31,19 @@ final class PreviewAudio {
         if (--references == 0) file.delete();
     }
 
-    static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled) throws Exception {
+    static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken) throws Exception {
+        if (track.source == MusicSources.Source.KUGOU) {
+            try {
+                return load(MusicSources.resolve(track), directory, cancelled, false);
+            } catch (IOException direct) {
+                checkCancelled(cancelled);
+                if (!DesktopSources.available(desktopToken)) {
+                    if (!track.kugouPaid) throw direct;
+                    throw new IOException("酷狗手机直连没取得这首音频。连接电脑后可用上游 musicdl 再试。", direct);
+                }
+                return load(DesktopSources.resolveKugou(track, desktopToken), directory, cancelled, false);
+            }
+        }
         if (track.source != MusicSources.Source.BILI)
             return load(MusicSources.resolve(track), directory, cancelled, false);
 

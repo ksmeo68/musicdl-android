@@ -31,9 +31,13 @@ final class DesktopSources {
     static boolean available(String token) {
         if (!validToken(token)) return false;
         try {
-            JSONObject reply = request(token, "ping", "", false, 2500);
-            return "musicdl-finder".equals(reply.optString("app"));
+            return version(token) > 0;
         } catch (Exception ignored) { return false; }
+    }
+
+    static int version(String token) throws Exception {
+        JSONObject reply = request(token, "ping", "", false, 2500);
+        return "musicdl-finder".equals(reply.optString("app")) ? reply.optInt("version") : 0;
     }
 
     static List<Option> options(InputStream json) throws Exception {
@@ -69,6 +73,17 @@ final class DesktopSources {
         JSONObject result = request(track.bridge, "prepare", suffix, true, 120000);
         return new MusicSources.Media(Collections.singletonList(ADDRESS + track.bridge + "/api/audio" + suffix),
             Collections.emptyMap(), "audio/mpeg", ".mp3", result.optInt("seconds", track.seconds));
+    }
+
+    static MusicSources.Media resolveKugou(MusicSources.Track track, String token) throws Exception {
+        if (version(token) < 4) throw new IOException("连接助手版本较旧，请在电脑重新运行「连接手机音乐来源」。");
+        String query = "?hash=" + encode(track.id) + "&title=" + encode(track.title) + "&artist=" + encode(track.artist)
+            + "&seconds=" + track.seconds;
+        JSONObject result = request(token, "kugou", query, true, 120000);
+        String id = result.optString("id");
+        if (!id.matches("[0-9a-f]{24}")) throw new IOException("电脑没有返回当前版本的音轨。");
+        return new MusicSources.Media(Collections.singletonList(ADDRESS + token + "/api/audio?id=" + id),
+            Collections.emptyMap(), "audio/mpeg", ".mp3", track.seconds > 0 ? track.seconds : result.optInt("seconds"));
     }
 
     private static JSONObject request(String token, String route, String query, boolean post, int timeout) throws Exception {
