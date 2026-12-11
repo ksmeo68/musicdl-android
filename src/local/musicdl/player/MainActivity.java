@@ -518,7 +518,8 @@ public class MainActivity extends Activity {
             if (searchRequest != id) return;
             try {
                 List<MusicSources.Track> found = MusicSources.search(source, text);
-                onMain(() -> addResults(id, found, null));
+                String noMatch = source == MusicSources.Source.KUGOU && found.isEmpty() ? source.label + " · 暂无匹配歌曲。" : null;
+                onMain(() -> addResults(id, found, noMatch));
             } catch (Exception error) {
                 onMain(() -> addResults(id, null, source.label + " · " + message(error)));
             }

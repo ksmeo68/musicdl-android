@@ -25,6 +25,7 @@ import java.util.regex.Pattern;
 final class MusicSources {
     static final String UA = "Mozilla/5.0";
     private static final String BILI_UA = "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36";
+    private static final String KUGOU_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
     private static final Pattern BILI_VIDEO = Pattern.compile(
         "(?i)(?:^|https://(?:www\\.|m\\.)?bilibili\\.com/video/)(BV[0-9a-z]{10})(?=$|[/?#\\s])");
     private static final Pattern BILI_SHORT_LINK = Pattern.compile("https://b23\\.tv/[A-Za-z0-9]+");
@@ -46,23 +47,33 @@ final class MusicSources {
         final int seconds;
         final int part;
         final long cid;
+        final boolean kugouPaid;
         final String bridge, label, link;
         Track(Source source, String id, String title, String artist, int seconds) {
             this(source, id, title, artist, seconds, "", source.label, "");
+        }
+        Track(Source source, String id, String title, String artist, int seconds, boolean kugouPaid) {
+            this(source, id, title, artist, seconds, "", source.label, "", 1, 0, kugouPaid);
         }
         Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link) {
             this(source, id, title, artist, seconds, bridge, label, link, 1, 0);
         }
         Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link,
               int part, long cid) {
+            this(source, id, title, artist, seconds, bridge, label, link, part, cid, false);
+        }
+        private Track(Source source, String id, String title, String artist, int seconds, String bridge, String label, String link,
+                      int part, long cid, boolean kugouPaid) {
             this.source = source; this.id = id; this.title = title; this.artist = artist; this.seconds = seconds;
             this.bridge = bridge; this.label = label; this.link = link;
             this.part = part; this.cid = cid;
+            this.kugouPaid = kugouPaid;
         }
         String key() { return source.name() + ":" + id + (part > 1 ? ":p" + part : ""); }
         String byline() {
             return label + (artist.isEmpty() ? "" : " · " + (source == Source.BILI ? "UP 主 " : "") + artist)
-                + (part > 1 ? " · P" + part : "") + (seconds > 0 ? " · " + clock(seconds) : "");
+                + (part > 1 ? " · P" + part : "") + (seconds > 0 ? " · " + clock(seconds) : "")
+                + (kugouPaid ? " · 酷狗标注付费" : "");
         }
         String page() {
             if (source == Source.DESKTOP) return link;
@@ -124,6 +135,7 @@ final class MusicSources {
             String title;
             String artist;
             int duration;
+            boolean paid = false;
             switch (source) {
                 case BILI:
                     id = item.optString("bvid");
@@ -135,9 +147,12 @@ final class MusicSources {
                 case KUGOU:
                     id = first(item, "FileHash", "hash");
                     if (!id.matches("[a-fA-F0-9]{32}")) continue;
+                    if (!item.has("FileHash")) id = id.toUpperCase(Locale.ROOT);
                     title = first(item, "SongName", "songname");
                     artist = first(item, "SingerName", "singername");
                     duration = parseSeconds(first(item, "Duration", "duration"));
+                    int payType = item.optInt("PayType", item.optInt("pay_type"));
+                    paid = payType == 1 || payType == 3;
                     break;
                 default:
                     id = first(item, "MUSICRID", "musicrid").replaceFirst("^MUSIC_", "");
@@ -146,17 +161,44 @@ final class MusicSources {
                     artist = first(item, "ARTIST", "artist");
                     duration = parseSeconds(first(item, "DURATION", "duration"));
             }
-            if (!title.isEmpty() && seen.add(id)) tracks.add(new Track(source, id, title, artist, duration));
+            if (!title.isEmpty() && seen.add(id)) tracks.add(new Track(source, id, title, artist, duration, paid));
         }
         String[] tokens = query.toLowerCase(Locale.ROOT).split("\\s+");
-        tracks.sort((left, right) -> Integer.compare(score(right, tokens), score(left, tokens)));
+        String keyword = query;
+        tracks.sort(Comparator.comparingInt((Track track) -> score(track, tokens)
+            + (source == Source.KUGOU && track.title.equalsIgnoreCase(keyword) ? 2 : 0)).reversed());
         return tracks;
     }
 
     private static JSONArray kugouEntries(String keyword) throws Exception {
-        return object(getJson("https://songsearch.kugou.com/song_search_v2"
-                + "?format=json&keyword=" + encoded(keyword) + "&platform=WebFilter&page=1&pagesize=20",
-                headers(Source.KUGOU.referer)), "data").optJSONArray("lists");
+        String query = "?format=json&keyword=" + encoded(keyword) + "&page=1&pagesize=20";
+        Map<String, String> headers = headers(Source.KUGOU.referer);
+        headers.put("User-Agent", KUGOU_UA);
+        headers.put("Accept", "application/json, */*");
+        JSONArray web = null;
+        IOException webError = null;
+        try {
+            web = kugouCatalog("https://songsearch.kugou.com/song_search_v2" + query + "&platform=WebFilter",
+                headers, "lists");
+            if (web.length() > 0) return web;
+        } catch (IOException error) {
+            webError = error;
+        }
+        try {
+            return kugouCatalog("https://mobileservice.kugou.com/api/v3/search/song" + query, headers, "info");
+        } catch (IOException error) {
+            if (web != null) return web;
+            if (webError != null) error.addSuppressed(webError);
+            throw new IOException("酷狗两条搜索线路都未返回有效结果，请稍后再试。", error);
+        }
+    }
+
+    private static JSONArray kugouCatalog(String url, Map<String, String> headers, String field) throws Exception {
+        JSONObject catalog = getJson(url, headers);
+        JSONArray rows = object(catalog, "data").optJSONArray(field);
+        if (catalog.optInt("status") != 1 || catalog.optInt("error_code", catalog.optInt("errcode")) != 0 || rows == null)
+            throw new IOException("酷狗搜索暂时未返回歌曲列表。");
+        return rows;
     }
 
     static Media resolve(Track track) throws Exception {
@@ -169,11 +211,14 @@ final class MusicSources {
         String extension = ".mp3";
         switch (track.source) {
             case KUGOU:
+                headers.put("User-Agent", KUGOU_UA);
                 String key = md5(track.id + "kgcloudv2");
                 JSONObject result = getJson("https://trackercdn.kugou.com/i/v2/?cdnBackup=1&behavior=download"
                     + "&pid=1&cmd=21&appid=1001&hash=" + track.id + "&key=" + key, headers);
                 for (String field : Arrays.asList("url", "backup_url", "backupUrl", "mp3Url", "backupMp3Url"))
                     addUrls(urls, result.opt(field));
+                if (urls.isEmpty() && track.kugouPaid)
+                    throw new IOException("酷狗将这个版本标为付费，本应用未取得可播放音频。可以点「来源」到酷狗查看。");
                 break;
             default:
                 String answer = read("https://antiserver.kuwo.cn/anti.s?type=convert_url&rid="
