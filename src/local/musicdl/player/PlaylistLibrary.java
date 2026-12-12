@@ -1,6 +1,13 @@
 package local.musicdl.player;
 
 import android.content.Context;
+import android.content.ContentResolver;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -32,19 +39,35 @@ final class PlaylistLibrary {
     }
 
     private static final String KEY = "playlists";
+    private static final String BACKUP_TREE = "backup-tree";
+    private final ContentResolver resolver;
+    private final ExecutorService backups = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private volatile Uri backupTree;
+    private volatile String backupError;
+    private volatile int backupConnection;
+    private boolean linkingBackup;
     private static PlaylistLibrary instance;
     private final SharedPreferences preferences;
     private final List<Playlist> playlists = new ArrayList<>();
 
     static PlaylistLibrary get(Context context) {
-        if (instance == null) instance = new PlaylistLibrary(context.getSharedPreferences("music-playlists", Context.MODE_PRIVATE));
+        if (instance == null) instance = new PlaylistLibrary(context);
         return instance;
     }
 
-    private PlaylistLibrary(SharedPreferences preferences) {
-        this.preferences = preferences;
+    private PlaylistLibrary(Context context) {
+        preferences = context.getSharedPreferences("music-playlists", Context.MODE_PRIVATE);
+        resolver = context.getApplicationContext().getContentResolver();
+        String tree = preferences.getString(BACKUP_TREE, "");
+        backupTree = tree.isEmpty() ? null : Uri.parse(tree);
         try {
-            JSONArray entries = new JSONArray(preferences.getString(KEY, "[]"));
+            playlists.addAll(decode(new JSONArray(preferences.getString(KEY, "[]"))));
+        } catch (JSONException ignored) {}
+    }
+
+    private static List<Playlist> decode(JSONArray entries) {
+        List<Playlist> decoded = new ArrayList<>();
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject entry = entries.optJSONObject(i);
                 if (entry == null) continue;
@@ -58,9 +81,89 @@ final class PlaylistLibrary {
                     if (item == null || item.optString("uri").isEmpty() || item.optString("title").isEmpty()) continue;
                     songs.add(new PlaybackService.Item(item.optString("uri"), item.optString("title"), item.optString("subtitle")));
                 }
-                playlists.add(new Playlist(id, name, songs));
+                decoded.add(new Playlist(id, name, songs));
             }
-        } catch (JSONException ignored) {}
+        return decoded;
+    }
+
+    boolean backupEnabled() { return backupTree != null; }
+
+    String backupStatus() {
+        if (linkingBackup) return "正在读取备份…";
+        if (backupError != null) return "备份未完成：" + backupError;
+        return backupEnabled() ? "自动备份已启用。" : "尚未开启自动备份。";
+    }
+
+    interface BackupResult { void done(boolean restored, String error); }
+
+    void connectBackup(Uri tree, int flags, BackupResult result) {
+        if (linkingBackup) { result.done(false, "正在连接，请稍候"); return; }
+        final int mode = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        if ((flags & mode) != mode) { result.done(false, "文件夹需要读写权限"); return; }
+        try { resolver.takePersistableUriPermission(tree, mode); }
+        catch (RuntimeException error) { result.done(false, "无法保留文件夹权限"); return; }
+        linkingBackup = true;
+        int request = ++backupConnection;
+        backups.execute(() -> {
+            try {
+                JSONArray existing = new PlaylistBackup(resolver, tree).readLatest();
+                main.post(() -> {
+                    if (request != backupConnection) return;
+                    if (existing != null) {
+                        for (Playlist imported : decode(existing)) {
+                            // Imported playlists can reference shared MediaStore audio only.
+                            imported.songs.entrySet().removeIf(e -> {
+                                Uri uri = Uri.parse(e.getKey());
+                                return !"content".equals(uri.getScheme()) || !"media".equals(uri.getAuthority());
+                            });
+                            Playlist current = find(imported.id);
+                            if (current != null) imported.songs.forEach(current.songs::putIfAbsent);
+                            else {
+                                String original = imported.name;
+                                for (int n = 2; nameInUse(imported.name, null); n++) imported.name = original + "（" + n + "）";
+                                playlists.add(imported);
+                            }
+                        }
+                    }
+                    JSONArray snapshot = snapshot();
+                    preferences.edit().putString(KEY, snapshot.toString()).apply();
+                    backups.execute(() -> {
+                        try {
+                            if (request != backupConnection) return;
+                            new PlaylistBackup(resolver, tree).write(snapshot);
+                            main.post(() -> {
+                                if (request != backupConnection) return;
+                                backupTree = tree;
+                                backupError = null;
+                                linkingBackup = false;
+                                preferences.edit().putString(BACKUP_TREE, tree.toString()).apply();
+                                if (!snapshot.toString().equals(snapshot().toString())) save();
+                                result.done(existing != null, null);
+                            });
+                        } catch (Exception error) { main.post(() -> failBackupLink(request, result, error)); }
+                    });
+                });
+            } catch (Exception error) { main.post(() -> failBackupLink(request, result, error)); }
+        });
+    }
+
+    private void failBackupLink(int request, BackupResult result, Exception error) {
+        if (request != backupConnection) return;
+        linkingBackup = false;
+        result.done(false, backupMessage(error));
+    }
+
+    void disconnectBackup() {
+        ++backupConnection;
+        backupTree = null;
+        backupError = null;
+        linkingBackup = false;
+        preferences.edit().remove(BACKUP_TREE).apply();
+    }
+
+    private static String backupMessage(Exception error) {
+        return error instanceof java.io.IOException && error.getMessage() != null
+            ? error.getMessage() : "无法访问备份文件夹，请重新选择";
     }
 
     List<Playlist> all() { return Collections.unmodifiableList(playlists); }
@@ -137,7 +240,7 @@ final class PlaylistLibrary {
         }
     }
 
-    private void save() {
+    private JSONArray snapshot() {
         JSONArray entries = new JSONArray();
         for (Playlist playlist : playlists) {
             try {
@@ -148,6 +251,23 @@ final class PlaylistLibrary {
                 entries.put(new JSONObject().put("id", playlist.id).put("name", playlist.name).put("songs", songs));
             } catch (JSONException error) { throw new IllegalStateException("无法保存歌单。", error); }
         }
+        return entries;
+    }
+
+    private void save() {
+        JSONArray entries = snapshot();
         preferences.edit().putString(KEY, entries.toString()).apply();
+        Uri tree = backupTree;
+        if (tree == null || linkingBackup) return;
+        int request = backupConnection;
+        backups.execute(() -> {
+            if (request != backupConnection) return;
+            try {
+                new PlaylistBackup(resolver, tree).write(entries);
+                backupError = null;
+            } catch (Exception error) {
+                backupError = backupMessage(error);
+            }
+        });
     }
 }

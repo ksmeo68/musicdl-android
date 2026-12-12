@@ -6,6 +6,9 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.ContentUris;
+import android.database.Cursor;
+import android.provider.MediaStore;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -63,6 +66,18 @@ public class PlaybackService extends Service {
     private Item current;
     private boolean ready;
     private String status = "";
+    private int initialPosition;
+    private boolean resumeAfterRestore;
+    private boolean bookmarkDirty;
+    private long lastCheckpoint;
+    private final Runnable widgetTick = new Runnable() {
+        @Override public void run() {
+            if (!playing()) return;
+            if (SystemClock.elapsedRealtime() - lastCheckpoint >= 5000) checkpoint();
+            updateWidget();
+            main.postDelayed(this, 1000);
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
@@ -94,11 +109,75 @@ public class PlaybackService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
         String action = intent == null ? null : intent.getAction();
-        if (TOGGLE.equals(action)) toggle();
+        if (PlaybackWidget.CONTROL.equals(action)) {
+            // The PendingIntent is sent by a user tap in the launcher, including cold starts.
+            startForeground(NOTIFICATION, notification());
+            widgetCommand(intent.getIntExtra(PlaybackWidget.COMMAND, PlaybackWidget.PLAY));
+        } else if (TOGGLE.equals(action)) toggle();
         else if (NEXT.equals(action)) next(true);
         else if (PREVIOUS.equals(action)) next(false);
         else if (CLOSE.equals(action)) close();
         return START_NOT_STICKY;
+    }
+
+    private void widgetCommand(int command) {
+        if (ready) {
+            if (command == PlaybackWidget.PLAY) toggle();
+            else if (command == PlaybackWidget.PREV) next(false);
+            else if (command == PlaybackWidget.NEXT) next(true);
+            else if (command >= PlaybackWidget.SEEK && command <= PlaybackWidget.SEEK + 100) {
+                seek((int) ((long) duration() * (command - PlaybackWidget.SEEK) / 100));
+            }
+            return;
+        }
+        if (player != null) return; // Already preparing a track.
+        PlaybackBookmark saved = PlaybackBookmark.read(this);
+        if (saved.index < 0 && command == PlaybackWidget.PLAY) {
+            List<Item> local = availableMusic();
+            if (!local.isEmpty()) {
+                playLocal(local, 0);
+                return;
+            }
+        }
+        if (saved.index < 0) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            PlaybackWidget.show(this, new PlaybackWidget.Snapshot("", "轻点歌名，选择本地音乐", 0, 0, false));
+            return;
+        }
+        queue = new ArrayList<>(saved.items);
+        order.reset(queue.size(), saved.index);
+        int index = saved.index;
+        int restore = saved.position;
+        boolean autoPlay = true;
+        if (command == PlaybackWidget.PREV || command == PlaybackWidget.NEXT) {
+            int other = order.skip(command == PlaybackWidget.NEXT);
+            if (other >= 0) { index = other; restore = 0; }
+        } else if (command >= PlaybackWidget.SEEK && command <= PlaybackWidget.SEEK + 100) {
+            restore = (int) ((long) saved.duration * (command - PlaybackWidget.SEEK) / 100);
+            autoPlay = false;
+        }
+        openItem(queue.get(index), null, restore, autoPlay);
+    }
+
+    private List<Item> availableMusic() {
+        Uri audio = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        String[] columns = {MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
+            MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.RELATIVE_PATH};
+        List<Item> local = new ArrayList<>(), car = new ArrayList<>();
+        try (Cursor cursor = getContentResolver().query(audio, columns, null, null,
+                MediaStore.Audio.Media.DISPLAY_NAME + " COLLATE NOCASE")) {
+            while (cursor != null && cursor.moveToNext()) {
+                String title = cursor.getString(1);
+                String folder = cursor.getString(3);
+                if (title == null || folder == null || !folder.startsWith("Music/")) continue;
+                Item item = new Item(ContentUris.withAppendedId(audio, cursor.getLong(0)).toString(),
+                    title.replaceFirst("\\.[A-Za-z0-9]{2,5}$", ""), cursor.getString(2));
+                if (folder.equals("Music/车载音乐/")) car.add(item);
+                local.add(item);
+            }
+        } catch (RuntimeException ignored) {}
+        return car.isEmpty() ? local : car;
     }
 
     void playLocal(List<Item> items, int index) {
@@ -112,21 +191,32 @@ public class PlaybackService extends Service {
         if (current == null || queue.isEmpty()) return;
         if (deleted.contains(current.uri)) {
             close();
+            PlaybackBookmark.clear(this);
+            PlaybackWidget.reset(this);
         } else if (queue.removeIf(item -> deleted.contains(item.uri))) {
             order.reset(queue.size(), queue.indexOf(current));
+            bookmarkDirty = true;
+            checkpoint();
         }
     }
 
     void pauseForPreview() { pause(); }
 
     void playPreview(MusicSources.Track track, File file, String subtitle) {
+        checkpoint();
         queue = Collections.emptyList();
         order.reset(0, -1);
         startItem(new Item("", track.title, subtitle, track.key()), file);
     }
 
-    private void startItem(Item item, File preview) {
+    private void startItem(Item item, File preview) { openItem(item, preview, 0, true); }
+
+    private void openItem(Item item, File preview, int offset, boolean autoPlay) {
+        main.removeCallbacks(widgetTick);
         releasePlayer();
+        initialPosition = offset;
+        resumeAfterRestore = autoPlay;
+        bookmarkDirty = preview == null;
         current = item;
         status = "正在打开音频…";
         session.setActive(true);
@@ -146,7 +236,20 @@ public class PlaybackService extends Service {
                 if (prepared != player) return;
                 ready = true;
                 prepared.setLooping(order.mode() == PlaybackOrder.Mode.REPEAT_ONE);
-                resume();
+                if (initialPosition > 0 && initialPosition < duration()) {
+                    prepared.seekTo(initialPosition, MediaPlayer.SEEK_CLOSEST);
+                } else {
+                    initialPosition = 0;
+                    if (resumeAfterRestore) resume(); else updateSession();
+                }
+            });
+            opening.setOnSeekCompleteListener(shifted -> {
+                if (shifted != player || !ready) return;
+                if (initialPosition > 0) {
+                    initialPosition = 0;
+                    if (resumeAfterRestore) { resume(); return; }
+                }
+                updateSession();
             });
             opening.setOnErrorListener((failed, what, extra) -> {
                 if (failed == player) playbackError("手机播放器无法打开这条音轨，请换一条结果。");
@@ -205,7 +308,8 @@ public class PlaybackService extends Service {
 
     void seek(int position) {
         if (ready && player != null) {
-            try { player.seekTo(position); updateSession(); } catch (IllegalStateException ignored) {}
+            try { player.seekTo(Math.max(0, Math.min(position, duration())), MediaPlayer.SEEK_CLOSEST); }
+            catch (IllegalStateException ignored) {}
         }
     }
 
@@ -276,6 +380,27 @@ public class PlaybackService extends Service {
             PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS |
             PlaybackState.ACTION_STOP).setState(playerState, position(), playing() ? speed() : 0f, SystemClock.elapsedRealtime()).build());
         getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
+        checkpoint();
+        updateWidget();
+        main.removeCallbacks(widgetTick);
+        if (playing()) main.postDelayed(widgetTick, 1000);
+    }
+
+    private void checkpoint() {
+        if (!ready || current == null || queue.isEmpty() || initialPosition > 0) return;
+        int at = "播放结束".equals(status) ? 0 : position();
+        if (bookmarkDirty) {
+            PlaybackBookmark.save(this, queue, queue.indexOf(current), at, duration());
+            bookmarkDirty = false;
+        } else {
+            PlaybackBookmark.updatePosition(this, at, duration());
+        }
+        lastCheckpoint = SystemClock.elapsedRealtime();
+    }
+
+    private void updateWidget() {
+        if (current != null) PlaybackWidget.show(this, new PlaybackWidget.Snapshot(
+            current.title, status, position(), duration(), playing()));
     }
 
     private PendingIntent action(String name, int code) {
@@ -303,11 +428,14 @@ public class PlaybackService extends Service {
     }
 
     private void close() {
+        checkpoint();
+        main.removeCallbacks(widgetTick);
         releasePlayer();
         queue = Collections.emptyList();
         order.reset(0, -1);
         audioManager.abandonAudioFocusRequest(focus);
         current = null;
+        PlaybackWidget.reset(this);
         session.setActive(false);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
@@ -315,14 +443,11 @@ public class PlaybackService extends Service {
 
     @Override public void onDestroy() {
         main.removeCallbacksAndMessages(null);
+        checkpoint();
         releasePlayer();
+        PlaybackWidget.reset(this);
         audioManager.abandonAudioFocusRequest(focus);
         session.release();
         super.onDestroy();
     }
 }
-
-
-
-
-

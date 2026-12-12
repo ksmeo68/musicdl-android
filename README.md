@@ -45,3 +45,6 @@ python .\connect_phone.py
 输出文件为 `musicdl-音乐.apk`。构建签名使用本地 `dev-signing.p12`，首次构建时会自动生成。覆盖升级时需使用之前的签名文件。
 
 APK 内集成了 CharlesPikachu 的 musicdl，适用 [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)。
+
+### 桌面播放卡片
+长按安卓主屏幕空白处，在小组件中添加「musicdl 桌面播放器」。点播放可直接续播上次的本地队列；没有播放记录时，优先播放「车载音乐」文件夹，否则播放 Music 目录。卡片显示歌名和进度，可播放、暂停、切歌，轻点进度条的不同位置可以跳播。不需要保持应用界面打开。

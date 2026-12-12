@@ -11,6 +11,10 @@
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
     <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+    <receiver android:name=".PlaybackWidget" android:label="musicdl 桌面播放器" android:exported="false">
+      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+      <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_playback_info" />
+    </receiver>
   </application>
 </manifest>
 

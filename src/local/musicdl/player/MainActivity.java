@@ -82,6 +82,7 @@ public class MainActivity extends Activity {
     private static final int DELETE_MEDIA = 16;
     private static final int DELETE_MEDIA_LEGACY = 17;
     private static final int RECOGNIZE_PERMISSION = 18;
+    private static final int PLAYLIST_BACKUP_FOLDER = 19;
 
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService searchWorkers = Executors.newFixedThreadPool(5);
@@ -122,6 +123,7 @@ public class MainActivity extends Activity {
     private int searchesRemaining;
     private String query = "";
     private String searchHint = "支持粘贴 B 站视频链接或 BV 号。";
+    private String previewHint = "";
     private String localError;
     private MusicSources.Track selected;
     private MusicSources.Track playable;
@@ -131,10 +133,12 @@ public class MainActivity extends Activity {
     private ScrollView contentScroll;
     private ScrollView playerScreen;
     private LinearLayout brandBar;
-    private LinearLayout stickyBar;
+    private LinearLayout browseContent;
+    private LinearLayout searchFeedback;
+    private LinearLayout selectionDock;
+    private TextView previewFeedback;
     private LinearLayout navigation;
     private LinearLayout compactPlayer;
-    private boolean stickyReady;
     private LinearLayout body;
     private LinearLayout results;
     private TextView note;
@@ -272,43 +276,26 @@ public class MainActivity extends Activity {
         body = column();
         body.setPadding(dp(20), dp(8), dp(20), dp(14));
         contentScroll.addView(body);
-        stage.addView(contentScroll, new FrameLayout.LayoutParams(-1, -1));
+        browseContent = column();
+        searchFeedback = column();
+        searchFeedback.setPadding(dp(20), 0, dp(20), 0);
+        searchFeedback.setBackgroundColor(PAPER);
+        browseContent.addView(searchFeedback, new LinearLayout.LayoutParams(-1, -2));
+        browseContent.addView(contentScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        selectionDock = column();
+        selectionDock.setPadding(dp(12), 0, dp(12), 0);
+        selectionDock.setBackgroundColor(PAPER);
+        browseContent.addView(selectionDock, new LinearLayout.LayoutParams(-1, -2));
+        stage.addView(browseContent, new FrameLayout.LayoutParams(-1, -1));
         playerScreen = buildPlayerScreen();
         stage.addView(playerScreen, new FrameLayout.LayoutParams(-1, -1));
         root.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
-
-        stickyBar = column();
-        stickyBar.setBackgroundColor(PAPER);
-        stickyBar.setVisibility(View.GONE);
-        root.addView(stickyBar, new LinearLayout.LayoutParams(-1, -2));
 
         buildCompactPlayer();
         buildNavigation();
         setPlayerExpanded(playerExpanded);
         refreshPlayer();
         show(Page.SEARCH);
-    }
-
-    private void clearSticky() {
-        stickyReady = false;
-        stickyBar.removeAllViews();
-        updatePlayerVisibility();
-    }
-
-    private void showSticky(View content) {
-        stickyBar.removeAllViews();
-        if (content == null) {
-            stickyReady = false;
-        } else {
-            if (content.getParent() instanceof ViewGroup) ((ViewGroup) content.getParent()).removeView(content);
-            stickyBar.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
-            LinearLayout panel = column();
-            panel.setPadding(dp(20), dp(8), dp(20), dp(8));
-            panel.addView(content, new LinearLayout.LayoutParams(-1, -2));
-            stickyBar.addView(panel, new LinearLayout.LayoutParams(-1, -2));
-            stickyReady = true;
-        }
-        updatePlayerVisibility();
     }
 
     private void buildNavigation() {
@@ -489,11 +476,10 @@ public class MainActivity extends Activity {
     private void updatePlayerVisibility() {
         int browse = playerExpanded ? View.GONE : View.VISIBLE;
         brandBar.setVisibility(browse);
-        contentScroll.setVisibility(browse);
+        browseContent.setVisibility(browse);
         int dock = playerExpanded || keyboardVisible ? View.GONE : View.VISIBLE;
         compactPlayer.setVisibility(dock);
         navigation.setVisibility(dock);
-        stickyBar.setVisibility(stickyReady && dock == View.VISIBLE ? View.VISIBLE : View.GONE);
         playerScreen.setVisibility(playerExpanded ? View.VISIBLE : View.GONE);
     }
 
@@ -512,7 +498,8 @@ public class MainActivity extends Activity {
         styleTab(localTab, Shape.FOLDER, page == Page.LIBRARY);
         styleTab(playlistTab, Shape.PLAYLIST, page == Page.PLAYLISTS);
         body.removeAllViews();
-        clearSticky();
+        searchFeedback.removeAllViews();
+        selectionDock.removeAllViews();
         contentScroll.scrollTo(0, 0);
         if (page == Page.PLAYLISTS) {
             renderPlaylistPage();
@@ -526,6 +513,9 @@ public class MainActivity extends Activity {
             modes.addView(allMusic, weighted(1));
             body.addView(modes);
             localActions = row();
+            localActions.setPadding(dp(9), dp(4), dp(5), dp(4));
+            localActions.setBackground(round(TINT, 12));
+            localActions.setVisibility(View.GONE);
             selectionCount = text("", 13, INK, true);
             localActions.addView(selectionCount, weighted(1));
             cancelSelection = button("取消选择", false, () -> { selectedLocal.clear(); renderLocal(); });
@@ -536,6 +526,10 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams deleteLayout = new LinearLayout.LayoutParams(-2, -2);
             deleteLayout.leftMargin = dp(5);
             localActions.addView(deleteSelected, deleteLayout);
+            LinearLayout.LayoutParams selectionLayout = new LinearLayout.LayoutParams(-1, -2);
+            selectionLayout.topMargin = dp(6);
+            selectionLayout.bottomMargin = dp(4);
+            selectionDock.addView(localActions, selectionLayout);
             note = hint();
             body.addView(note);
             results = column();
@@ -589,9 +583,17 @@ public class MainActivity extends Activity {
             sourceMargin.topMargin = dp(9);
             body.addView(sources, sourceMargin);
             note = hint();
+            note.setPadding(0, dp(4), 0, dp(4));
+            limitText(note, 3);
+            note.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            searchFeedback.addView(note);
+            previewFeedback = hint();
+            previewFeedback.setPadding(0, 0, 0, dp(5));
+            limitText(previewFeedback, 2);
+            searchFeedback.addView(previewFeedback);
+            searchFeedback.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
             results = column();
             body.addView(results);
-            showSticky(note);
             renderSearch();
         }
     }
@@ -780,8 +782,9 @@ public class MainActivity extends Activity {
         if (found != null) tracks.addAll(found);
         if (error != null) failures.add(error);
         searchesRemaining--;
-        searchHint = tracks.isEmpty() ? (searchesRemaining > 0 ? "正在搜索…" : "没有找到可用的结果。")
-            : tracks.size() + " 条结果" + (searchesRemaining > 0 ? " · 还有来源在搜索" : "");
+        searchHint = searchesRemaining > 0
+            ? tracks.size() + " 条结果 · 还有 " + searchesRemaining + " 个来源在搜索"
+            : (tracks.isEmpty() ? "没有找到可用的结果。" : tracks.size() + " 条结果");
         if (page == Page.SEARCH) renderSearch();
     }
 
@@ -796,6 +799,8 @@ public class MainActivity extends Activity {
             .setItems(failures.toArray(new String[0]), null)
             .setPositiveButton("关闭", null).show() : null);
         note.setClickable(showDetails);
+        previewFeedback.setText(previewHint);
+        previewFeedback.setVisibility(previewHint.isEmpty() ? View.GONE : View.VISIBLE);
         results.removeAllViews();
         for (MusicSources.Track item : tracks) {
             LinearLayout entry = row();
@@ -826,7 +831,7 @@ public class MainActivity extends Activity {
         if (service != null) service.pauseForPreview();
         int request = ++previewRequest;
         String sourceBridge = desktopToken;
-        searchHint = "正在获取试听音频 · " + track.title;
+        previewHint = "正在获取试听音频 · " + track.title;
         renderSearch();
         workers.execute(() -> {
             try {
@@ -836,7 +841,7 @@ public class MainActivity extends Activity {
                     if (dead || request != previewRequest) { audio.release(); return; }
                     if (!visible || service == null) {
                         audio.release();
-                        searchHint = "返回后点「重新试听」继续。";
+                        previewHint = "返回后点「重新试听」继续。";
                         if (page == Page.SEARCH) renderSearch();
                         return;
                     }
@@ -845,18 +850,18 @@ public class MainActivity extends Activity {
                         startService(new Intent(this, PlaybackService.class));
                         String subtitle = track.byline() + (audio.media.preview ? " · 试听片段" : "");
                         service.playPreview(track, audio.file, subtitle);
-                        searchHint = audio.media.preview ? "酷狗只返回了试听片段，完整歌曲需要付费。" : "音频已取得，正在打开播放器…";
+                        previewHint = audio.media.preview ? "酷狗只返回了试听片段，完整歌曲需要付费。" : "音频已取得，正在打开播放器…";
                     } catch (RuntimeException error) {
                         preparedAudio = null;
                         audio.release();
-                        searchHint = "未能打开播放器，请重新试听。";
+                        previewHint = "未能打开播放器，请重新试听。";
                     }
                     if (page == Page.SEARCH) renderSearch();
                 });
             } catch (Exception error) {
                 onMain(() -> {
                     if (request != previewRequest) return;
-                    searchHint = "试听失败 · " + message(error);
+                    previewHint = "试听失败 · " + message(error);
                     if (page == Page.SEARCH) renderSearch();
                 });
             }
@@ -1033,6 +1038,7 @@ public class MainActivity extends Activity {
         }
         LinearLayout heading = row();
         heading.addView(pageTitle("歌单"), new LinearLayout.LayoutParams(0, -2, 1));
+        heading.addView(button("歌单备份", false, this::showPlaylistBackup));
         heading.addView(button("新建歌单", true, () -> editPlaylistName(null, this::openPlaylist)));
         body.addView(heading);
         if (playlists.all().isEmpty()) {
@@ -1051,6 +1057,25 @@ public class MainActivity extends Activity {
             entry.setOnClickListener(view -> openPlaylist(playlist));
             addResultRow(entry);
         }
+    }
+
+    private void showPlaylistBackup() {
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+            .setTitle("歌单备份")
+            .setMessage(playlists.backupStatus() + "\n\n请选择「文档」下的公共文件夹。卸载不会删除备份；重装后选回同一文件夹，即可合并恢复。只备份歌单和曲目记录，不复制音频文件。")
+            .setPositiveButton("选择备份文件夹", (window, which) -> {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                try { startActivityForResult(intent, PLAYLIST_BACKUP_FOLDER); }
+                catch (Exception error) { toast("无法打开系统文件夹选择器。"); }
+            })
+            .setNegativeButton("关闭", null);
+        if (playlists.backupEnabled()) dialog.setNeutralButton("停止备份", (window, which) -> {
+            playlists.disconnectBackup();
+            toast("已停止自动备份；原文件仍保留。");
+        });
+        dialog.show();
     }
 
     private void openPlaylist(PlaylistLibrary.Playlist playlist) {
@@ -1259,11 +1284,11 @@ public class MainActivity extends Activity {
         boolean all = localFolder.isEmpty();
         boolean choosing = !selectedLocal.isEmpty();
         boolean deleting = !pendingDeletion.isEmpty();
+        localActions.setVisibility(choosing ? View.VISIBLE : View.GONE);
         selectionCount.setText("已选 " + selectedLocal.size() + " 首");
         deleteSelected.setEnabled(!deleting);
         cancelSelection.setEnabled(!deleting);
         addSelectedToPlaylist.setEnabled(!deleting);
-        showSticky(choosing ? localActions : null);
         style(folderChoice, !all);
         style(allMusic, all);
         List<PlaybackService.Item> items = all ? allLocalTracks
@@ -1392,6 +1417,19 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PLAYLIST_BACKUP_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                playlists.connectBackup(data.getData(), data.getFlags(), (restored, error) -> {
+                    if (dead) return;
+                    if (error != null) toast("歌单备份失败 · " + error);
+                    else {
+                        toast(restored ? "已恢复现有备份，并开启自动备份。" : "已开启自动备份。");
+                        if (page == Page.PLAYLISTS) renderPlaylistPage();
+                    }
+                });
+            }
+            return;
+        }
         if (requestCode == DELETE_MEDIA && !pendingDeletion.isEmpty()) {
             if (resultCode == RESULT_OK) {
                 for (Uri uri : pendingDeletion) deletedLocal.add(uri.toString());
@@ -1453,7 +1491,7 @@ public class MainActivity extends Activity {
         if (item != null && selected != null && preparedAudio != null && duration > 0 && position > 0
             && item.speedKey.equals(key(selected)) && playable != selected) {
             playable = selected;
-            searchHint = "正在试听 · 确认版本后点下载";
+            previewHint = "正在试听 · 确认版本后点下载";
             if (page == Page.SEARCH) renderSearch();
         }
     }
