@@ -70,6 +70,40 @@ public class PlaybackService extends Service {
     private boolean resumeAfterRestore;
     private boolean bookmarkDirty;
     private long lastCheckpoint;
+    private long sleepDeadline;
+    private boolean sleepAtEnd;
+    private final Runnable sleepTick = new Runnable() {
+        @Override public void run() {
+            if (sleepDeadline == 0) return;
+            long remaining = sleepDeadline - SystemClock.elapsedRealtime();
+            if (remaining > 0) {
+                main.postDelayed(this, Math.min(remaining, 1000L));
+                return;
+            }
+            sleepDeadline = 0;
+            resumeAfterRestore = false;
+            status = "定时已结束";
+            pause();
+        }
+    };
+
+    // -1 stops at the end of the current recording, 0 cancels the timer.
+    void sleep(int minutes) {
+        main.removeCallbacks(sleepTick);
+        sleepAtEnd = minutes == -1 && current != null;
+        sleepDeadline = minutes > 0 ? SystemClock.elapsedRealtime() + minutes * 60000L : 0;
+        if (sleepDeadline != 0) main.post(sleepTick);
+        if (ready && player != null) player.setLooping(loopTrack());
+    }
+
+    private boolean loopTrack() { return !sleepAtEnd && order.mode() == PlaybackOrder.Mode.REPEAT_ONE; }
+
+    String sleepLabel() {
+        if (sleepAtEnd) return "播完这首";
+        if (sleepDeadline == 0) return "";
+        long seconds = Math.max(0L, sleepDeadline - SystemClock.elapsedRealtime() + 999L) / 1000L;
+        return String.format(java.util.Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
+    }
     private final Runnable widgetTick = new Runnable() {
         @Override public void run() {
             if (!playing()) return;
@@ -212,6 +246,7 @@ public class PlaybackService extends Service {
     private void startItem(Item item, File preview) { openItem(item, preview, 0, true); }
 
     private void openItem(Item item, File preview, int offset, boolean autoPlay) {
+        if (sleepAtEnd && item != current) sleep(0);
         main.removeCallbacks(widgetTick);
         releasePlayer();
         initialPosition = offset;
@@ -224,6 +259,7 @@ public class PlaybackService extends Service {
         MediaPlayer opening = new MediaPlayer();
         player = opening;
         try {
+            opening.setWakeMode(this, android.os.PowerManager.PARTIAL_WAKE_LOCK);
             opening.setAudioAttributes(AUDIO);
             if (preview == null) {
                 opening.setDataSource(this, Uri.parse(item.uri));
@@ -235,7 +271,7 @@ public class PlaybackService extends Service {
             opening.setOnPreparedListener(prepared -> {
                 if (prepared != player) return;
                 ready = true;
-                prepared.setLooping(order.mode() == PlaybackOrder.Mode.REPEAT_ONE);
+                prepared.setLooping(loopTrack());
                 if (initialPosition > 0 && initialPosition < duration()) {
                     prepared.seekTo(initialPosition, MediaPlayer.SEEK_CLOSEST);
                 } else {
@@ -257,6 +293,13 @@ public class PlaybackService extends Service {
             });
             opening.setOnCompletionListener(completed -> {
                 if (completed != player) return;
+                if (sleepAtEnd || (sleepDeadline != 0 && SystemClock.elapsedRealtime() >= sleepDeadline)) {
+                    sleep(0);
+                    status = "播放结束";
+                    audioManager.abandonAudioFocusRequest(focus);
+                    updateSession();
+                    return;
+                }
                 int next = order.completed();
                 if (next >= 0) startItem(queue.get(next), null);
                 else {
@@ -327,7 +370,7 @@ public class PlaybackService extends Service {
         if (mode == order.mode()) return;
         order.mode(mode);
         getSharedPreferences("playback", MODE_PRIVATE).edit().putString("mode", mode.name()).apply();
-        if (ready && player != null) player.setLooping(mode == PlaybackOrder.Mode.REPEAT_ONE);
+        if (ready && player != null) player.setLooping(loopTrack());
     }
 
     float speed() {
@@ -428,6 +471,7 @@ public class PlaybackService extends Service {
     }
 
     private void close() {
+        sleep(0);
         checkpoint();
         main.removeCallbacks(widgetTick);
         releasePlayer();

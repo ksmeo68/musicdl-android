@@ -51,7 +51,6 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -170,11 +169,16 @@ public class MainActivity extends Activity {
     private Button cancelSelection;
     private ImageButton play;
     private ImageButton largePlay;
-    private Button speed;
+    private Button modeChoice, timerLabel, lyricSwitch;
+    private LyricPane lyricPane;
+    private String lyricKey;
+    private boolean showLyrics;
+    private int lyricRequest;
+    private static final int IMPORT_LYRICS = 22;
+    private PlaybackService.Item importingFor;
     private ImageButton previous;
     private ImageButton next;
     private SeekBar seek;
-    private final EnumMap<PlaybackOrder.Mode, Button> modeButtons = new EnumMap<>(PlaybackOrder.Mode.class);
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder token) {
@@ -204,6 +208,7 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(PAPER);
         playerExpanded = state != null && state.getBoolean("player-expanded");
         build();
+        toggleLyrics(state != null && state.getBoolean("lyrics-shown"));
         if (state != null) {
             openedPlaylist = playlists.find(state.getString("opened-playlist", ""));
             show(Page.valueOf(state.getString("page", Page.SEARCH.name())));
@@ -241,6 +246,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putBoolean("lyrics-shown", showLyrics);
         if (outgoingPlaylist != null) state.putParcelable("outgoing-playlist", outgoingPlaylist);
         state.putBoolean("player-expanded", playerExpanded);
         state.putString("page", page.name());
@@ -379,18 +385,25 @@ public class MainActivity extends Activity {
         TextView heading = text("正在播放", 14, MUTED, true);
         heading.setGravity(Gravity.CENTER);
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
-        header.addView(new View(this), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        lyricSwitch = button("歌词", false, () -> toggleLyrics(!showLyrics));
+        lyricSwitch.setPadding(0, 0, 0, 0);
+        header.addView(lyricSwitch, new LinearLayout.LayoutParams(dp(48), dp(38)));
         player.addView(header);
 
+        FrameLayout stage = new FrameLayout(this);
         playerCover = badge(Shape.DISC, 272, TINT, ACCENT);
-        LinearLayout.LayoutParams art = new LinearLayout.LayoutParams(dp(272), dp(272));
-        art.gravity = Gravity.CENTER_HORIZONTAL;
-        art.setMargins(0, dp(13), 0, dp(19));
-        player.addView(playerCover, art);
-        player.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            int width = right - left;
-            if (width == oldRight - oldLeft) return;
-            int size = Math.min(dp(288), Math.max(dp(100), width - dp(64)));
+        playerCover.setContentDescription("查看歌词");
+        playerCover.setOnClickListener(v -> toggleLyrics(true));
+        FrameLayout.LayoutParams art = new FrameLayout.LayoutParams(dp(272), dp(272), Gravity.CENTER);
+        stage.addView(playerCover, art);
+        lyricPane = new LyricPane(this, ms -> { if (service != null) service.seek(ms); });
+        stage.addView(lyricPane, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout.LayoutParams stageLayout = new LinearLayout.LayoutParams(-1, dp(164), 1f);
+        stageLayout.setMargins(0, dp(12), 0, dp(16));
+        player.addView(stage, stageLayout);
+        stage.addOnLayoutChangeListener((view, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            int size = Math.min(dp(310), Math.min(r - l, b - t));
+            if (size <= 0 || art.width == size) return;
             art.width = size;
             art.height = size;
             playerCover.setLayoutParams(art);
@@ -449,23 +462,24 @@ public class MainActivity extends Activity {
         controlsLayout.topMargin = dp(12);
         player.addView(controls, controlsLayout);
 
-        LinearLayout modes = row();
-        for (PlaybackOrder.Mode mode : PlaybackOrder.Mode.values()) {
-            Button choice = button(mode.label, false, () -> {
-                if (service != null) service.setMode(mode);
-                refreshPlayer();
-            });
-            modeButtons.put(mode, choice);
-            modes.addView(choice, weighted(1));
-        }
-        LinearLayout.LayoutParams modeLayout = new LinearLayout.LayoutParams(-1, -2);
-        modeLayout.topMargin = dp(16);
-        player.addView(modes, modeLayout);
-        speed = button("倍速 1.00×", false, this::speedDialog);
-        LinearLayout.LayoutParams speedLayout = new LinearLayout.LayoutParams(-2, -2);
-        speedLayout.gravity = Gravity.CENTER_HORIZONTAL;
-        speedLayout.topMargin = dp(8);
-        player.addView(speed, speedLayout);
+        LinearLayout footer = row();
+        modeChoice = button("顺序播放", false, () -> {
+            if (service == null) return;
+            PlaybackOrder.Mode[] modes = PlaybackOrder.Mode.values();
+            service.setMode(modes[(service.mode().ordinal() + 1) % modes.length]);
+            refreshPlayer();
+        });
+        footer.addView(modeChoice);
+        timerLabel = button("", false, this::timerDialog);
+        timerLabel.setBackground(touchBackground(Color.TRANSPARENT, 12));
+        timerLabel.setTextColor(ACCENT);
+        timerLabel.setSingleLine(true);
+        footer.addView(timerLabel, new LinearLayout.LayoutParams(0, dp(46), 1));
+        footer.addView(iconButton(Shape.MORE, "更多播放设置", 27, INK, this::showMore),
+            new LinearLayout.LayoutParams(dp(48), dp(48)));
+        LinearLayout.LayoutParams footerLayout = new LinearLayout.LayoutParams(-1, -2);
+        footerLayout.topMargin = dp(15);
+        player.addView(footer, footerLayout);
         return scroll;
     }
 
@@ -1609,6 +1623,12 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == IMPORT_LYRICS) {
+            PlaybackService.Item target = importingFor;
+            importingFor = null;
+            if (resultCode == RESULT_OK && data != null) importLyrics(data.getData(), target);
+            return;
+        }
         if (requestCode == IMPORT_PLAYLIST || requestCode == SAVE_PLAYLIST) {
             Uri file = outgoingPlaylist;
             outgoingPlaylist = null;
@@ -1650,15 +1670,11 @@ public class MainActivity extends Activity {
     }
 
     private void refreshPlayer() {
-        for (PlaybackOrder.Mode mode : PlaybackOrder.Mode.values()) {
-            Button choice = modeButtons.get(mode);
-            boolean selectedMode = service != null && service.mode() == mode;
-            choice.setEnabled(service != null);
-            if (choice.isSelected() != selectedMode) {
-                choice.setSelected(selectedMode);
-                style(choice, selectedMode);
-            }
-        }
+        modeChoice.setEnabled(service != null);
+        if (service != null) changeText(modeChoice, service.mode().label);
+        String remaining = service == null ? "" : service.sleepLabel();
+        timerLabel.setVisibility(remaining.isEmpty() ? View.INVISIBLE : View.VISIBLE);
+        changeText(timerLabel, remaining.isEmpty() ? "" : "定时 · " + remaining);
 
         PlaybackService.Item item = service == null ? null : service.current();
         boolean playing = item != null && service.playing();
@@ -1681,9 +1697,7 @@ public class MainActivity extends Activity {
         previous.setAlpha(previous.isEnabled() ? 1f : .38f);
         next.setEnabled(item != null && service.canSkip(true));
         next.setAlpha(next.isEnabled() ? 1f : .38f);
-        speed.setEnabled(item != null);
-        changeText(speed, String.format(Locale.ROOT, "倍速 %.2f×", item == null ? 1f : service.speed()));
-        speed.setAlpha(speed.isEnabled() ? 1f : .48f);
+        updateLyrics(item, position, duration);
 
         seek.setEnabled(duration > 0);
         miniProgress.setMax(duration);
@@ -1757,6 +1771,173 @@ public class MainActivity extends Activity {
     }
 
 
+
+    private void showMore() {
+        android.app.Dialog sheet = new android.app.Dialog(this);
+        sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        LinearLayout menu = column();
+        menu.setPadding(dp(18), dp(18), dp(18), dp(20));
+        menu.setBackground(round(PAPER, 24));
+        TextView label = text("更多播放设置", 18, INK, true);
+        label.setPadding(dp(8), 0, 0, dp(12));
+        menu.addView(label);
+        boolean hasItem = service != null && service.current() != null;
+        String timer = service == null ? "" : service.sleepLabel();
+        addSetting(menu, sheet, "定时关闭", timer.isEmpty() ? "未开启" : timer, service != null, this::timerDialog);
+        addSetting(menu, sheet, "单曲倍速", hasItem ? String.format(Locale.ROOT, "%.2f×", service.speed()) : "未播放", hasItem, this::speedDialog);
+        addSetting(menu, sheet, "导入歌词", "LRC / TXT", hasItem, this::chooseLyrics);
+        addSetting(menu, sheet, "在线歌词", onlineLyrics() ? "已开启" : "未开启", true, this::lyricSettings);
+        Button cancel = button("关闭", false, sheet::dismiss);
+        menu.addView(cancel, new LinearLayout.LayoutParams(-1, -2));
+        sheet.setContentView(menu);
+        android.view.Window window = sheet.getWindow();
+        window.setBackgroundDrawableResource(android.R.color.transparent);
+        window.setGravity(Gravity.BOTTOM);
+        sheet.show();
+        window.setLayout(-1, -2);
+    }
+
+    private void addSetting(LinearLayout menu, android.app.Dialog sheet, String name, String detail,
+                            boolean enabled, Runnable run) {
+        LinearLayout entry = row();
+        entry.setPadding(dp(8), 0, dp(8), 0);
+        entry.setBackground(touchBackground(PAPER, 12));
+        entry.addView(text(name, 16, INK, false), new LinearLayout.LayoutParams(0, -2, 1));
+        entry.addView(text(detail + "   ›", 14, MUTED, false));
+        if (enabled) {
+            entry.setFocusable(true);
+            entry.setOnClickListener(v -> { sheet.dismiss(); run.run(); });
+        } else entry.setAlpha(.4f);
+        menu.addView(entry, new LinearLayout.LayoutParams(-1, dp(54)));
+    }
+
+    private void timerDialog() {
+        if (service == null) return;
+        String timer = service.sleepLabel();
+        new AlertDialog.Builder(this).setTitle(timer.isEmpty() ? "定时关闭" : "定时关闭 · " + timer)
+            .setItems(new String[]{"播完这首", "15 分钟", "30 分钟", "45 分钟", "60 分钟", "90 分钟", "自定义分钟数"},
+                (dialog, which) -> {
+                    if (which == 6) customTimer();
+                    else setTimer(new int[]{-1, 15, 30, 45, 60, 90}[which]);
+                }).setNegativeButton("返回", null)
+            .setNeutralButton(timer.isEmpty() ? null : "取消定时", (d, which) -> setTimer(0)).show();
+    }
+
+    private void customTimer() {
+        EditText field = new EditText(this);
+        field.setInputType(InputType.TYPE_CLASS_NUMBER);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
+        field.setHint("1 到 1440 分钟");
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("多少分钟后暂停？")
+            .setView(field).setPositiveButton("开始定时", null).setNegativeButton("取消", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            int minutes = 0;
+            try { minutes = Integer.parseInt(field.getText().toString()); } catch (NumberFormatException ignored) {}
+            if (minutes < 1 || minutes > 1440) { field.setError("请输入 1 到 1440 之间的分钟数"); return; }
+            dialog.dismiss();
+            setTimer(minutes);
+        });
+    }
+
+    private void setTimer(int minutes) {
+        if (service == null) return;
+        if (minutes == -1 && service.current() == null) { toast("请先播放歌曲。"); return; }
+        service.sleep(minutes);
+        refreshPlayer();
+        toast(minutes == 0 ? "已取消定时" : minutes == -1 ? "这首播完后暂停，切歌会取消定时" : minutes + " 分钟后暂停播放");
+    }
+
+    private boolean onlineLyrics() {
+        return getSharedPreferences("playback", MODE_PRIVATE).getBoolean("online-lyrics", false);
+    }
+
+    private void lyricSettings() {
+        new AlertDialog.Builder(this).setTitle("在线歌词")
+            .setMessage("打开歌词页时，可用歌名和歌手向 LRCLIB 查询歌词，匹配结果会缓存在手机上。导入的歌词优先显示。")
+            .setPositiveButton("开启查询", (d, i) -> allowLyrics(true))
+            .setNeutralButton("仅用本地", (d, i) -> allowLyrics(false))
+            .setNegativeButton("取消", null).show();
+    }
+
+    private void allowLyrics(boolean allowed) {
+        getSharedPreferences("playback", MODE_PRIVATE).edit().putBoolean("online-lyrics", allowed).apply();
+        lyricKey = null;
+        lyricRequest++;
+        refreshPlayer();
+    }
+
+    private void chooseLyrics() {
+        if (service == null || service.current() == null) { toast("请先选择歌曲。"); return; }
+        importingFor = service.current();
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE), IMPORT_LYRICS);
+        } catch (RuntimeException e) { toast("无法打开文件选择器。"); }
+    }
+
+    private void importLyrics(Uri uri, PlaybackService.Item target) {
+        if (target == null || uri == null || !"content".equals(uri.getScheme())) return;
+        workers.execute(() -> {
+            try {
+                Lyrics lyrics = Lyrics.importFile(this, target, uri);
+                onMain(() -> {
+                    toast("已保存「" + target.title + "」的歌词");
+                    if (service == null || service.current() == null || !target.speedKey.equals(service.current().speedKey)) return;
+                    lyricRequest++;
+                    lyricKey = target.speedKey;
+                    lyricPane.display(lyrics);
+                    toggleLyrics(true);
+                });
+            } catch (Exception e) { onMain(() -> toast("导入失败，请选择有效的 LRC 或 TXT 歌词文件。")); }
+        });
+    }
+
+    private void toggleLyrics(boolean visible) {
+        showLyrics = visible;
+        lyricPane.setVisibility(visible ? View.VISIBLE : View.GONE);
+        playerCover.setVisibility(visible ? View.GONE : View.VISIBLE);
+        lyricSwitch.setText(visible ? "封面" : "歌词");
+        if (playerScreen != null) refreshPlayer();
+    }
+
+    private void updateLyrics(PlaybackService.Item item, int position, int duration) {
+        if (!playerExpanded || !showLyrics || !visible) return;
+        if (item == null) {
+            if (!"".equals(lyricKey)) {
+                lyricKey = "";
+                lyricRequest++;
+                lyricPane.notice("播放歌曲后查看歌词", "", null);
+            }
+            return;
+        }
+        if (!item.speedKey.equals(lyricKey)) {
+            if (duration <= 0 && service != null && !service.canPlay()) {
+                lyricPane.notice("等待音频准备好…", "", null);
+                return;
+            }
+            lyricKey = item.speedKey;
+            int request = ++lyricRequest;
+            boolean online = onlineLyrics();
+            lyricPane.notice("正在查找歌词…", "", null);
+            workers.execute(() -> {
+                try {
+                    Lyrics lyrics = Lyrics.load(this, item, duration / 1000, online);
+                    onMain(() -> {
+                        if (request != lyricRequest) return;
+                        if (lyrics != null) lyricPane.display(lyrics);
+                        else if (!online) lyricPane.notice("还没有本地歌词\n也可以从右下角「···」导入", "查找在线歌词", this::lyricSettings);
+                        else lyricPane.notice("没找到这个版本的歌词", "导入本地歌词", this::chooseLyrics);
+                    });
+                } catch (Exception e) {
+                    onMain(() -> {
+                        if (request == lyricRequest)
+                            lyricPane.notice("暂时无法获取歌词", "重新加载", () -> { lyricKey = null; refreshPlayer(); });
+                    });
+                }
+            });
+        }
+        lyricPane.progress(position);
+    }
 
     private void speedDialog() {
         if (service == null || service.current() == null) return;
