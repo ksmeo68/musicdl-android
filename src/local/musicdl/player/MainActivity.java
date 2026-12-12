@@ -83,6 +83,12 @@ public class MainActivity extends Activity {
     private static final int DELETE_MEDIA_LEGACY = 17;
     private static final int RECOGNIZE_PERMISSION = 18;
     private static final int PLAYLIST_BACKUP_FOLDER = 19;
+    private static final int IMPORT_PLAYLIST = 20, SAVE_PLAYLIST = 21;
+    private Uri outgoingPlaylist;
+    private Button sharedStatus;
+    private String sharedState;
+    private int displayedCount;
+    private boolean displayedRunning;
 
     private final ExecutorService workers = Executors.newFixedThreadPool(4);
     private final ExecutorService searchWorkers = Executors.newFixedThreadPool(5);
@@ -203,6 +209,8 @@ public class MainActivity extends Activity {
             show(Page.valueOf(state.getString("page", Page.SEARCH.name())));
         }
         readDesktopIntent(getIntent());
+        if (state == null) handlePlaylistIntent(getIntent());
+        else outgoingPlaylist = state.getParcelable("outgoing-playlist");
         if (Build.VERSION.SDK_INT >= 30) {
             root.setOnApplyWindowInsetsListener((view, insets) -> {
                 android.graphics.Insets system = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -225,6 +233,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 if (dead) return;
                 refreshPlayer();
+                if (visible) updateSharedStatus();
                 main.postDelayed(this, 300);
             }
         });
@@ -232,6 +241,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        if (outgoingPlaylist != null) state.putParcelable("outgoing-playlist", outgoingPlaylist);
         state.putBoolean("player-expanded", playerExpanded);
         state.putString("page", page.name());
         if (openedPlaylist != null) state.putString("opened-playlist", openedPlaylist.id);
@@ -602,6 +612,7 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         readDesktopIntent(intent);
+        handlePlaylistIntent(intent);
     }
 
     private void readDesktopIntent(Intent intent) {
@@ -1041,6 +1052,8 @@ public class MainActivity extends Activity {
         heading.addView(button("歌单备份", false, this::showPlaylistBackup));
         heading.addView(button("新建歌单", true, () -> editPlaylistName(null, this::openPlaylist)));
         body.addView(heading);
+        body.addView(button("导入分享歌单", false, this::importPlaylist), new LinearLayout.LayoutParams(-1, -2));
+        showSharedStatus();
         if (playlists.all().isEmpty()) {
             TextView empty = hint();
             empty.setText("新建歌单后，可以下载歌曲或添加手机里的音乐。");
@@ -1056,6 +1069,181 @@ public class MainActivity extends Activity {
             entry.setFocusable(true);
             entry.setOnClickListener(view -> openPlaylist(playlist));
             addResultRow(entry);
+        }
+    }
+
+    private void sharePlaylist(PlaylistLibrary.Playlist playlist) {
+        String name = playlist.name();
+        List<PlaybackService.Item> songs = playlist.songs();
+        if (songs.isEmpty()) { toast("请先添加歌曲。"); return; }
+        if (songs.size() > SharedPlaylist.MAX_TRACKS) { toast("一次最多分享 1000 首，请分成几个歌单。"); return; }
+        new AlertDialog.Builder(this).setTitle("分享「" + name + "」")
+            .setMessage(songs.size() + " 首 · 仅分享歌单和曲目信息。朋友安装新版 musicdl 后，打开文件即可批量下载。")
+            .setPositiveButton("分享文件", (dialog, which) -> prepareShare(name, songs, false))
+            .setNeutralButton("保存文件", (dialog, which) -> prepareShare(name, songs, true))
+            .setNegativeButton("取消", null).show();
+    }
+
+    private void prepareShare(String name, List<PlaybackService.Item> songs, boolean save) {
+        toast("正在整理歌单…");
+        workers.execute(() -> {
+            try {
+                Uri file = PlaylistProvider.publish(this, SharedPlaylist.export(this, name, songs));
+                onMain(() -> {
+                    try {
+                        if (save) {
+                            outgoingPlaylist = file;
+                            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE).setType(PlaylistProvider.MIME)
+                                .putExtra(Intent.EXTRA_TITLE, file.getLastPathSegment()), SAVE_PLAYLIST);
+                        } else {
+                            Intent send = new Intent(Intent.ACTION_SEND).setType(PlaylistProvider.MIME)
+                                .putExtra(Intent.EXTRA_STREAM, file).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            send.setClipData(android.content.ClipData.newUri(getContentResolver(), name, file));
+                            startActivity(Intent.createChooser(send, "分享歌单"));
+                        }
+                    } catch (RuntimeException e) { toast("无法打开分享窗口，请尝试保存文件。"); }
+                });
+            } catch (Exception e) { onMain(() -> toast("无法分享 · " + message(e))); }
+        });
+    }
+
+    private void importPlaylist() {
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE), IMPORT_PLAYLIST);
+        } catch (RuntimeException e) { toast("无法打开文件选择器。"); }
+    }
+
+    private void handlePlaylistIntent(Intent intent) {
+        String action = intent.getAction();
+        if ("local.musicdl.player.DOWNLOADS".equals(action)) {
+            PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
+            setPlayerExpanded(false);
+            openPlaylist(job == null ? null : playlists.find(job.id));
+        } else if (Intent.ACTION_VIEW.equals(action) || Intent.ACTION_SEND.equals(action)) {
+            try {
+                Uri uri = Intent.ACTION_SEND.equals(action) ? intent.getParcelableExtra(Intent.EXTRA_STREAM) : intent.getData();
+                if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0)
+                    uri = intent.getClipData().getItemAt(0).getUri();
+                readSharedPlaylist(uri);
+            } catch (RuntimeException e) { toast("无法打开，请从歌单页导入文件。"); }
+        }
+    }
+
+    private void readSharedPlaylist(Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())) { toast("请选择分享的歌单文件。"); return; }
+        workers.execute(() -> {
+            try (InputStream stream = getContentResolver().openInputStream(uri)) {
+                SharedPlaylist list = SharedPlaylist.read(stream);
+                onMain(() -> previewSharedPlaylist(list));
+            } catch (Exception error) {
+                onMain(() -> new AlertDialog.Builder(this).setTitle("无法导入歌单")
+                    .setMessage("请先把朋友分享的 .musicdl.json 文件保存到手机，再从「歌单」导入。")
+                    .setPositiveButton("选择文件", (d, i) -> importPlaylist()).setNegativeButton("关闭", null).show());
+            }
+        });
+    }
+
+    private void previewSharedPlaylist(SharedPlaylist list) {
+        String[] rows = new String[list.songs.size()];
+        for (int i = 0; i < rows.length; i++) rows[i] = (i + 1) + ".  " + list.songs.get(i).description();
+        LinearLayout header = column();
+        header.setPadding(dp(22), dp(20), dp(22), dp(10));
+        TextView name = text(list.name, 20, INK, true);
+        limitText(name, 2);
+        header.addView(name);
+        TextView subtitle = text(rows.length + " 首 · 新建歌单并下载完整歌曲，已有文件会复用。部分歌曲可能受音源限制，下载会使用网络流量。", 13, MUTED, false);
+        subtitle.setPadding(0, dp(7), 0, 0);
+        header.addView(subtitle);
+        android.widget.ArrayAdapter<String> previewRows = new android.widget.ArrayAdapter<String>(
+                this, android.R.layout.simple_list_item_1, rows) {
+            @Override public boolean areAllItemsEnabled() { return false; }
+            @Override public boolean isEnabled(int position) { return false; }
+        };
+        new AlertDialog.Builder(this).setCustomTitle(header).setAdapter(previewRows, null)
+            .setPositiveButton("全部下载", (d, i) -> beginSharedDownload(list))
+            .setNegativeButton("取消", null).show();
+    }
+
+    private void beginSharedDownload(SharedPlaylist list) {
+        PlaylistDownloadService.Job previous = PlaylistDownloadService.get(this);
+        if (previous != null && previous.running) {
+            toast("已有歌单正在下载，请完成后再导入。");
+            return;
+        }
+        if (previous != null && previous.completed < previous.uris.length && playlists.find(previous.id) != null) {
+            new AlertDialog.Builder(this).setTitle("还有歌单未下载完")
+                .setMessage("开始新任务后，旧歌单和已下载的音乐会保留，但未完成项将不能直接重试。")
+                .setPositiveButton("开始新任务", (d, i) -> createSharedDownload(list))
+                .setNegativeButton("查看旧任务", (d, i) -> { setPlayerExpanded(false); openPlaylist(playlists.find(previous.id)); })
+                .show();
+            return;
+        }
+        createSharedDownload(list);
+    }
+
+    private void createSharedDownload(SharedPlaylist list) {
+        String name = list.name;
+        for (int n = 2; playlists.nameInUse(name, null); n++) name = list.name + "（" + n + "）";
+        PlaylistLibrary.Playlist destination = playlists.create(name, Collections.emptyList());
+        PlaylistDownloadService.Job job = new PlaylistDownloadService.Job(destination.id, list);
+        if (!PlaylistDownloadService.start(this, job)) toast("无法开始下载，请点进度栏重试。");
+        setPlayerExpanded(false);
+        openPlaylist(destination);
+    }
+
+    private void showSharedStatus() {
+        sharedStatus = null;
+        PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
+        if (job == null || playlists.find(job.id) == null || (openedPlaylist != null && !openedPlaylist.id.equals(job.id))) return;
+        sharedStatus = button("", false, () -> {
+            if (openedPlaylist == null) { openPlaylist(playlists.find(job.id)); return; }
+            if (job.running) {
+                new AlertDialog.Builder(this).setTitle("停止下载？").setMessage("已加入歌单的歌曲会保留，可稍后继续。")
+                    .setPositiveButton("停止下载", (d, i) -> job.cancel = true).setNegativeButton("继续下载", null).show();
+            } else if (job.completed < job.uris.length) {
+                new AlertDialog.Builder(this).setTitle("未下载的歌曲").setItems(job.pending(), (d, which) -> {
+                    int index = 0;
+                    while (index < job.uris.length) {
+                        if (job.uris[index] == null && which-- == 0) break;
+                        index++;
+                    }
+                    if (index == job.uris.length) return;
+                    query = job.list.songs.get(index).title;
+                    show(Page.SEARCH);
+                    search(query);
+                }).setPositiveButton("重试未完成项", (d, i) -> {
+                    if (!PlaylistDownloadService.start(this, job)) toast("暂时无法重试。");
+                    renderPlaylistPage();
+                }).setNegativeButton("关闭", null).show();
+            } else toast("整张歌单已处理完成。");
+        });
+        sharedStatus.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        limitText(sharedStatus, 2);
+        body.addView(sharedStatus, new LinearLayout.LayoutParams(-1, -2));
+        sharedState = "";
+        displayedCount = job.completed;
+        displayedRunning = job.running;
+        updateSharedStatus();
+    }
+
+    private void updateSharedStatus() {
+        if (page != Page.PLAYLISTS || sharedStatus == null) return;
+        PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
+        if (job == null) return;
+        PlaylistLibrary.Playlist destination = playlists.find(job.id);
+        if (destination == null) return;
+        String state = (openedPlaylist == null ? destination.name() + " · " : "") + job.summary()
+            + (openedPlaylist == null ? "  ›" : job.running ? "  · 点此停止" : job.completed < job.uris.length ? "  · 查看详情" : "");
+        if (!sharedState.equals(state)) {
+            sharedStatus.setText(state);
+            sharedState = state;
+        }
+        if (displayedCount != job.completed || displayedRunning != job.running) {
+            displayedCount = job.completed;
+            displayedRunning = job.running;
+            renderPlaylistPage();
         }
     }
 
@@ -1088,6 +1276,7 @@ public class MainActivity extends Activity {
         header.addView(iconButton(Shape.BACK, "返回歌单", 22, INK, () -> openPlaylist(null)),
             new LinearLayout.LayoutParams(dp(44), dp(44)));
         header.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1));
+        header.addView(button("分享歌单", false, () -> sharePlaylist(playlist)));
         header.addView(button("歌单管理", false, () -> managePlaylist(playlist)));
         body.addView(header);
 
@@ -1096,6 +1285,7 @@ public class MainActivity extends Activity {
         count.setText(playlist.size() + " 首");
         count.setPadding(0, 0, 0, dp(11));
         body.addView(count);
+        showSharedStatus();
 
         List<PlaybackService.Item> songs = playlist.songs();
         LinearLayout controls = row();
@@ -1142,6 +1332,8 @@ public class MainActivity extends Activity {
             } else {
                 new AlertDialog.Builder(this).setTitle("删除「" + playlist.name() + "」？")
                     .setNegativeButton("取消", null).setPositiveButton("删除歌单", (confirm, which) -> {
+                        PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
+                        if (job != null && job.id.equals(playlist.id)) job.cancel = true;
                         playlists.delete(playlist);
                         openPlaylist(null);
                     }).show();
@@ -1417,6 +1609,22 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == IMPORT_PLAYLIST || requestCode == SAVE_PLAYLIST) {
+            Uri file = outgoingPlaylist;
+            outgoingPlaylist = null;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+            Uri target = data.getData();
+            if (requestCode == IMPORT_PLAYLIST) readSharedPlaylist(target);
+            else if (file != null && "content".equals(target.getScheme())) workers.execute(() -> {
+                try (InputStream input = getContentResolver().openInputStream(file);
+                     java.io.OutputStream output = getContentResolver().openOutputStream(target, "wt")) {
+                    byte[] buffer = new byte[8192];
+                    for (int n; (n = input.read(buffer)) != -1;) output.write(buffer, 0, n);
+                } catch (Exception e) { onMain(() -> toast("保存歌单失败，请重新选择位置。")); return; }
+                onMain(() -> toast("歌单文件已保存。"));
+            });
+            return;
+        }
         if (requestCode == PLAYLIST_BACKUP_FOLDER) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 playlists.connectBackup(data.getData(), data.getFlags(), (restored, error) -> {

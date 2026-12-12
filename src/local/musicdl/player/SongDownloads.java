@@ -18,11 +18,16 @@ final class SongDownloads {
     private static final String FOLDER = "Music/musicdl/";
 
     static PlaybackService.Item existing(Context context, MusicSources.Track track) {
-        String saved = context.getSharedPreferences("downloads", Context.MODE_PRIVATE).getString(track.key(), "");
+        return existingKey(context, track.key(), track.title, track.byline());
+    }
+
+    static PlaybackService.Item existingKey(Context context, String key, String title, String subtitle) {
+        String saved = context.getSharedPreferences("downloads", Context.MODE_PRIVATE).getString(key, "");
         if (saved.isEmpty()) return null;
         Uri uri = Uri.parse(saved);
         try (ParcelFileDescriptor handle = context.getContentResolver().openFileDescriptor(uri, "r")) {
-            return handle == null ? null : libraryItem(track, uri);
+            return handle == null ? null : new PlaybackService.Item(
+                ContentUris.withAppendedId(AUDIO, ContentUris.parseId(uri)).toString(), title, subtitle);
         } catch (IOException | RuntimeException ignored) { return null; }
     }
 
@@ -57,6 +62,7 @@ final class SongDownloads {
         }
         PlaybackService.Item item = libraryItem(track, uri);
         context.getSharedPreferences("downloads", Context.MODE_PRIVATE).edit().putString(track.key(), uri.toString()).apply();
+        context.getSharedPreferences("download-labels", Context.MODE_PRIVATE).edit().putString(track.key(), track.label).apply();
         SharedPreferences speeds = context.getSharedPreferences("track-speeds", Context.MODE_PRIVATE);
         if (speeds.contains(track.key())) speeds.edit().putFloat(item.speedKey, speeds.getFloat(track.key(), 1f)).apply();
         return item;

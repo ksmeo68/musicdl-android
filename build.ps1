@@ -1,4 +1,6 @@
 param(
+  [switch]$Arm64,
+  [switch]$Offline,
   [string]$Jdk = $env:JAVA_HOME,
   [string]$Sdk = $env:ANDROID_HOME,
   [string]$Gradle = 'gradle',
@@ -18,6 +20,7 @@ if (-not $Sdk) { throw 'Set ANDROID_HOME or pass -Sdk with an Android SDK instal
 $buildTools = Join-Path $Sdk 'build-tools\35.0.1'
 $projectKey = Join-Path $PSScriptRoot 'dev-signing.p12'
 $apk = Join-Path $PSScriptRoot 'musicdl-音乐.apk'
+if ($Arm64) { $apk = Join-Path $PSScriptRoot 'musicdl-音乐-arm64.apk' }
 $stage = Join-Path $WorkRoot ('musicdl-android-' + [guid]::NewGuid().ToString('N'))
 $javaTemp = Join-Path $stage 'java-tmp'
 
@@ -36,7 +39,10 @@ foreach ($inputPath in $inputs) {
 Push-Location $stage
 try {
   $jvmOptions = '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8 -Djava.io.tmpdir="' + $javaTemp.Replace('\', '/') + '"'
-  Invoke-Checked $Gradle @('-Dorg.gradle.native=false', $jvmOptions, '--console=plain', '--no-daemon', 'assembleRelease')
+  $options = @('-Dorg.gradle.native=false', $jvmOptions, '--console=plain', '--no-daemon')
+  if ($Arm64) { $options += '-PphoneArm64' }
+  if ($Offline) { $options += '--offline' }
+  Invoke-Checked $Gradle ($options + 'assembleRelease')
 } finally {
   Pop-Location
 }

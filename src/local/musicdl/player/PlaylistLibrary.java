@@ -220,6 +220,23 @@ final class PlaylistLibrary {
         if (playlist.songs.remove(uri) != null) save();
     }
 
+    // Retrying an earlier failure should fill its position without disturbing unrelated tracks.
+    void insertShared(Playlist playlist, PlaybackService.Item song, String before) {
+        if (playlist.hasSong(song.uri)) return;
+        if (before == null || !playlist.hasSong(before)) {
+            playlist.songs.put(song.uri, song);
+        } else {
+            Map<String, PlaybackService.Item> ordered = new LinkedHashMap<>();
+            for (PlaybackService.Item entry : playlist.songs.values()) {
+                if (entry.uri.equals(before)) ordered.put(song.uri, song);
+                ordered.put(entry.uri, entry);
+            }
+            playlist.songs.clear();
+            playlist.songs.putAll(ordered);
+        }
+        save();
+    }
+
     void removeDeletedSongs(Collection<String> uris) {
         boolean changed = false;
         for (Playlist playlist : playlists) if (playlist.songs.keySet().removeAll(uris)) changed = true;

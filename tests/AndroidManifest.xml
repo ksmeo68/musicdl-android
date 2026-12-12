@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.musicdl.check">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
+    <application android:label="Playlist share check"/>
+    <instrumentation android:name=".PlaylistShareCheck" android:targetPackage="local.musicdl.player"/>
+</manifest>
