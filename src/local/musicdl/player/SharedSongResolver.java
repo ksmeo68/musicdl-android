@@ -16,11 +16,13 @@ final class SharedSongResolver {
     final String token;
     final List<DesktopSources.Option> options;
     final BooleanSupplier stopped;
+    final TransferProgress progress;
     private final List<MusicSources.Track> local = new ArrayList<>();
     private boolean indexed;
     boolean reused;
 
-    SharedSongResolver(Context context, BooleanSupplier stopped) throws Exception {
+    SharedSongResolver(Context context, BooleanSupplier stopped, TransferProgress progress) throws Exception {
+        this.progress = progress;
         this.context = context;
         this.stopped = stopped;
         token = context.getSharedPreferences("source-options", 0).getString("desktop-token", "");
@@ -124,10 +126,11 @@ final class SharedSongResolver {
         if (stopped.getAsBoolean()) throw new IOException("已停止");
         PlaybackService.Item saved = SongDownloads.existing(context, track);
         if (saved != null) { reused = true; return saved; }
-        PreviewAudio audio = PreviewAudio.loadFull(track, context.getCacheDir(), stopped, token);
+        PreviewAudio audio = PreviewAudio.loadFull(track, context.getCacheDir(), stopped, token, progress);
         try {
             if (stopped.getAsBoolean()) throw new IOException("已停止");
             if (audio.media.preview) throw new IOException("只有试听片段");
+            progress.stage("正在保存…");
             return SongDownloads.save(context, track, audio);
         } finally { audio.release(); }
     }

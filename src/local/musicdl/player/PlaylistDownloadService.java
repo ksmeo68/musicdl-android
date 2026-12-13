@@ -33,6 +33,7 @@ public final class PlaylistDownloadService extends Service {
         final SharedPlaylist list;
         final String[] uris, errors;
         int completed, reused, index;
+        final TransferProgress transfer = new TransferProgress();
         volatile boolean cancel;
         boolean running;
         String problem = "";
@@ -46,7 +47,7 @@ public final class PlaylistDownloadService extends Service {
 
         String summary() {
             int count = uris.length;
-            if (running) return (cancel ? "正在停止" : "下载中") + " · " + (index + 1) + "/" + count
+            if (running) return (cancel ? "正在停止" : "已完成") + " · " + completed + "/" + count
                 + "  " + list.songs.get(index).title;
             if (!problem.isEmpty()) return problem;
             return (completed == count ? "下载完成" : cancel ? "已停止" : "部分未完成")
@@ -100,6 +101,7 @@ public final class PlaylistDownloadService extends Service {
         if (previous != null && previous.running) return false;
         current = job;
         job.cancel = false;
+        job.transfer.stage("正在准备…");
         job.running = true;
         job.problem = "";
         try {
@@ -125,7 +127,7 @@ public final class PlaylistDownloadService extends Service {
         Job job = active;
         worker.execute(() -> {
             try {
-                SharedSongResolver resolver = new SharedSongResolver(this, () -> job.cancel);
+                SharedSongResolver resolver = new SharedSongResolver(this, () -> job.cancel, job.transfer);
                 main.post(() -> next(job, resolver, 0));
             } catch (Exception e) {
                 main.post(() -> { if (active == job) { job.problem = "音源初始化失败"; finishJob(); } });
@@ -141,7 +143,7 @@ public final class PlaylistDownloadService extends Service {
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         return new Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(active.list.name).setContentText(active.summary()).setContentIntent(action)
-            .setOnlyAlertOnce(true).setOngoing(true).setProgress(active.uris.length, active.index, false).build();
+            .setOnlyAlertOnce(true).setOngoing(true).setProgress(active.uris.length, active.completed, false).build();
     }
 
     private void next(Job job, SharedSongResolver resolver, int from) {
@@ -153,6 +155,7 @@ public final class PlaylistDownloadService extends Service {
         }
         int i = from;
         job.index = i;
+        job.transfer.stage("正在查找歌曲…");
         getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
         worker.execute(() -> {
             try {

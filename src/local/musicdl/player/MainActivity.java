@@ -85,6 +85,8 @@ public class MainActivity extends Activity {
     private static final int IMPORT_PLAYLIST = 20, SAVE_PLAYLIST = 21;
     private Uri outgoingPlaylist;
     private Button sharedStatus;
+    private ProgressBar playlistProgress;
+    private DownloadView sharedTransfer;
     private String sharedState;
     private int displayedCount;
     private boolean displayedRunning;
@@ -95,7 +97,7 @@ public class MainActivity extends Activity {
     private final EnumSet<MusicSources.Source> enabled = EnumSet.of(MusicSources.Source.BILI, MusicSources.Source.KUGOU, MusicSources.Source.KUWO);
     private final List<MusicSources.Track> tracks = new ArrayList<>();
     private final List<String> failures = new ArrayList<>();
-    private final Set<String> saving = new HashSet<>();
+    private final Map<String, TransferProgress> saving = new HashMap<>();
     private final Set<String> selectedLocal = new LinkedHashSet<>();
     private final Set<String> deletedLocal = new HashSet<>();
     private List<Uri> pendingDeletion = Collections.emptyList();
@@ -852,7 +854,9 @@ public class MainActivity extends Activity {
             title.setFocusable(true);
             title.setOnClickListener(view -> preview(item));
             entry.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-            boolean pending = saving.contains(key(item));
+            TransferProgress transfer = saving.get(key(item));
+            boolean pending = transfer != null;
+            if (pending) title.addView(new DownloadView(transfer, true));
             ImageButton save = iconButton(Shape.DOWNLOAD, pending ? "下载中…" : "下载", 19, INK, () -> download(item));
             save.setEnabled(!pending);
             save.setAlpha(pending ? .4f : 1f);
@@ -948,7 +952,9 @@ public class MainActivity extends Activity {
 
     private void download(MusicSources.Track track, Set<String> destinations) {
         String key = key(track);
-        if (!saving.add(key)) return;
+        if (saving.containsKey(key)) return;
+        TransferProgress transfer = new TransferProgress();
+        saving.put(key, transfer);
         PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected)) && !preparedAudio.media.preview
             ? preparedAudio : null;
         if (cached != null) cached.retain();
@@ -959,7 +965,8 @@ public class MainActivity extends Activity {
             try {
                 PlaybackService.Item saved = SongDownloads.existing(this, track);
                 if (saved == null) {
-                    if (audio == null) audio = PreviewAudio.loadFull(track, getCacheDir(), () -> false, sourceBridge);
+                    if (audio == null) audio = PreviewAudio.loadFull(track, getCacheDir(), () -> false, sourceBridge, transfer);
+                    transfer.stage("正在保存…");
                     saved = SongDownloads.save(this, track, audio);
                 }
                 PlaybackService.Item song = saved;
@@ -967,7 +974,7 @@ public class MainActivity extends Activity {
                     saving.remove(key);
                     int addedTo = playlists.addDownloadedSong(destinations, song);
                     if (dead) return;
-                    toast(addedTo == 0 ? "歌曲已下载，所选歌单已删除。" : "已加入 " + addedTo + " 个歌单。");
+                    toast(addedTo == 0 ? "歌曲已下载，所选歌单已删除。" : "已保存「" + track.title + "」到 " + addedTo + " 个歌单");
                     if (page == Page.SEARCH) renderSearch();
                     if (page == Page.PLAYLISTS) renderPlaylistPage();
                     if (hasLibraryView() && permitted()) loadLibrary();
@@ -1258,6 +1265,10 @@ public class MainActivity extends Activity {
         sharedStatus.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         limitText(sharedStatus, 2);
         body.addView(sharedStatus, new LinearLayout.LayoutParams(-1, -2));
+        playlistProgress = downloadBar();
+        body.addView(playlistProgress, new LinearLayout.LayoutParams(-1, dp(8)));
+        sharedTransfer = new DownloadView(job.transfer, true);
+        body.addView(sharedTransfer, new LinearLayout.LayoutParams(-1, -2));
         sharedState = "";
         displayedCount = job.completed;
         displayedRunning = job.running;
@@ -1270,6 +1281,10 @@ public class MainActivity extends Activity {
         if (job == null) return;
         PlaylistLibrary.Playlist destination = playlists.find(job.id);
         if (destination == null) return;
+        playlistProgress.setMax(Math.max(1, job.uris.length));
+        playlistProgress.setProgress(job.completed);
+        playlistProgress.setContentDescription("已完成 " + job.completed + " 首，共 " + job.uris.length + " 首");
+        sharedTransfer.setVisibility(job.running && !job.cancel ? View.VISIBLE : View.GONE);
         String state = (openedPlaylist == null ? destination.name() + " · " : "") + job.summary()
             + (openedPlaylist == null ? "  ›" : job.running ? "  · 点此停止" : job.completed < job.uris.length ? "  · 查看详情" : "");
         if (!sharedState.equals(state)) {
@@ -2158,19 +2173,26 @@ public class MainActivity extends Activity {
         voiceBusy = true;
         stopVoice = false;
         int duration = service == null ? 0 : service.duration();
-        voiceDialog = new AlertDialog.Builder(this).setTitle("离线听写")
+        TransferProgress transfer = new TransferProgress();
+        DownloadView view = new DownloadView(transfer, false);
+        view.setPadding(dp(24), dp(8), dp(24), dp(8));
+        voiceDialog = new AlertDialog.Builder(this).setTitle("离线听写").setView(view)
             .setMessage("正在准备…").setCancelable(false).setNegativeButton("取消", null).show();
         voiceDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
             stopVoice = true;
+            view.setVisibility(View.GONE);
             voiceDialog.setMessage("正在停止…");
             v.setEnabled(false);
         });
         Consumer<String> progress = value -> onMain(() -> {
-            if (voiceDialog != null && !stopVoice) voiceDialog.setMessage(value);
+            if (voiceDialog != null && !stopVoice) {
+                voiceDialog.setMessage(value);
+                view.refresh();
+            }
         });
         workers.execute(() -> {
             try {
-                if (!voice.ready()) voice.install(() -> stopVoice, progress);
+                if (!voice.ready()) voice.install(() -> stopVoice, progress, transfer);
                 Lyrics draft = item == null ? null : voice.run(this, item, duration, () -> stopVoice, progress);
                 onMain(() -> {
                     if (draft == null) { toast("离线模型已就绪"); return; }
@@ -2352,6 +2374,56 @@ public class MainActivity extends Activity {
         limitText(title, 2);
         title.setPadding(0, dp(6), 0, dp(12));
         return title;
+    }
+
+    private ProgressBar downloadBar() {
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        bar.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(RULE));
+        return bar;
+    }
+
+    private final class DownloadView extends LinearLayout implements Runnable {
+        private final ProgressBar bar = downloadBar();
+        private final TextView caption = text("", 12, ACCENT, false);
+        private final TransferProgress transfer;
+        private final boolean showStage;
+        private TransferProgress.State displayed;
+
+        DownloadView(TransferProgress transfer, boolean showStage) {
+            super(MainActivity.this);
+            this.transfer = transfer;
+            this.showStage = showStage;
+            setOrientation(VERTICAL);
+            setPadding(0, dp(4), 0, dp(4));
+            addView(bar, new LinearLayout.LayoutParams(-1, dp(8)));
+            addView(caption, new LinearLayout.LayoutParams(-1, -2));
+            refresh();
+        }
+        void refresh() {
+            TransferProgress.State next = transfer.read();
+            if (displayed == next) return;
+            displayed = next;
+            bar.setIndeterminate(next.percent < 0);
+            if (next.percent >= 0) bar.setProgress(next.percent);
+            caption.setVisibility(showStage || next.percent >= 0 ? VISIBLE : GONE);
+            caption.setText(next.label);
+        }
+        @Override public void run() {
+            if (!isAttachedToWindow() || getVisibility() != VISIBLE) return;
+            refresh();
+            postDelayed(this, 200);
+        }
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            run();
+        }
+        @Override protected void onDetachedFromWindow() {
+            removeCallbacks(this);
+            super.onDetachedFromWindow();
+        }
     }
 
     private LinearLayout trackText(String title, String subtitle) {

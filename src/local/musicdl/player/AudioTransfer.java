@@ -16,18 +16,22 @@ final class AudioTransfer {
     private static final Pattern CONTENT_RANGE = Pattern.compile("bytes 0-([0-9]+)/([0-9]+)");
     interface Validation { void check() throws IOException; }
 
-    static void fetch(MusicSources.Media media, File file, BooleanSupplier cancelled, Validation validation)
+    static void fetch(MusicSources.Media media, File file, BooleanSupplier cancelled, TransferProgress progress, Validation validation)
             throws IOException {
         IOException last = new IOException("这个来源没有可用的音频链接。");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(85);
         if (media.cached != null) {
             try (InputStream in = new FileInputStream(media.cached); OutputStream out = new FileOutputStream(file)) {
+                long total = media.cached.length(), copied = 0;
+                progress.bytes(0, total);
                 byte[] buffer = new byte[64 * 1024];
                 int count;
                 while ((count = in.read(buffer)) != -1) {
                     check(cancelled, deadline);
                     out.write(buffer, 0, count);
+                    progress.bytes(copied += count, total);
                 }
+                progress.stage("正在校验…");
                 validation.check();
                 return;
             } catch (IOException error) {
@@ -38,7 +42,9 @@ final class AudioTransfer {
         for (String url : media.urls) {
             check(cancelled, deadline);
             try {
-                copy(url, media, file, cancelled, deadline);
+                progress.stage("正在连接…");
+                copy(url, media, file, cancelled, deadline, progress);
+                progress.stage("正在校验…");
                 validation.check();
                 return;
             } catch (InterruptedIOException error) {
@@ -51,7 +57,8 @@ final class AudioTransfer {
         throw last;
     }
 
-    private static void copy(String url, MusicSources.Media media, File file, BooleanSupplier cancelled, long deadline)
+    private static void copy(String url, MusicSources.Media media, File file, BooleanSupplier cancelled, long deadline,
+                             TransferProgress progress)
             throws IOException {
         HttpURLConnection conn = MusicSources.connect(url, media.headers);
         try {
@@ -66,6 +73,7 @@ final class AudioTransfer {
             if (type != null && (type.startsWith("text/") || type.contains("json")))
                 throw new IOException("来源返回了网页，未提供音频。");
             long written = 0;
+            progress.bytes(0, expectedBytes);
             try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(file)) {
                 byte[] buffer = new byte[64 * 1024];
                 int count;
@@ -73,6 +81,7 @@ final class AudioTransfer {
                     check(cancelled, deadline);
                     out.write(buffer, 0, count);
                     written += count;
+                    progress.bytes(written, expectedBytes);
                 }
             }
             if (written == 0 || (expectedBytes >= 0 && written != expectedBytes))

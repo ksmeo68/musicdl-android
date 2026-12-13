@@ -90,14 +90,16 @@ final class PhoneSources {
         return new MusicSources.Media(urls, headers, mime, "." + extension, row.optInt("seconds"), cached, hls);
     }
 
-    static void fetchHls(MusicSources.Media media, File destination, BooleanSupplier cancelled) throws IOException {
+    static void fetchHls(MusicSources.Media media, File destination, BooleanSupplier cancelled,
+                         TransferProgress progress) throws IOException {
         PyObject hls = Python.getInstance().getModule("hls_audio");
         String headers = new JSONObject(media.headers).toString();
         RuntimeException last = null;
         for (String url : media.urls) {
             if (cancelled.getAsBoolean()) break;
             try {
-                hls.callAttr("save", url, headers, destination.getAbsolutePath(), new Cancellation(cancelled));
+                progress.stage("正在获取分段信息…");
+                hls.callAttr("save", url, headers, destination.getAbsolutePath(), new Cancellation(cancelled, progress));
                 return;
             } catch (RuntimeException error) { last = error; }
         }
@@ -106,7 +108,12 @@ final class PhoneSources {
 
     public static final class Cancellation {
         private final BooleanSupplier cancelled;
-        private Cancellation(BooleanSupplier cancelled) { this.cancelled = cancelled; }
+        private final TransferProgress progress;
+        private Cancellation(BooleanSupplier cancelled, TransferProgress progress) {
+            this.cancelled = cancelled;
+            this.progress = progress;
+        }
+        public void report(int done, int total, long bytes) { progress.segments(done, total, bytes); }
         public boolean getAsBoolean() { return cancelled.getAsBoolean(); }
     }
 }

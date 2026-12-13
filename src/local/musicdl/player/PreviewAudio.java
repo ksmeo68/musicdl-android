@@ -35,26 +35,28 @@ final class PreviewAudio {
     }
 
     static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken) throws Exception {
-        return load(track, directory, cancelled, desktopToken, true);
+        return load(track, directory, cancelled, desktopToken, true, new TransferProgress());
     }
 
-    static PreviewAudio loadFull(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken) throws Exception {
-        return load(track, directory, cancelled, desktopToken, false);
+    static PreviewAudio loadFull(MusicSources.Track track, File directory, BooleanSupplier cancelled,
+                                 String desktopToken, TransferProgress progress) throws Exception {
+        progress.stage("正在准备下载…");
+        return load(track, directory, cancelled, desktopToken, false, progress);
     }
 
     private static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken,
-                                     boolean allowPreview) throws Exception {
+                                     boolean allowPreview, TransferProgress progress) throws Exception {
         if (track.source == MusicSources.Source.KUGOU) {
             IOException direct;
             try {
-                return load(MusicSources.resolve(track), directory, cancelled, false);
+                return load(MusicSources.resolve(track), directory, cancelled, false, progress);
             } catch (IOException error) {
                 direct = error;
             }
             checkCancelled(cancelled);
             if (DesktopSources.available(desktopToken)) {
                 try {
-                    return load(DesktopSources.resolveKugou(track, desktopToken), directory, cancelled, false);
+                    return load(DesktopSources.resolveKugou(track, desktopToken), directory, cancelled, false, progress);
                 } catch (IOException desktop) {
                     direct.addSuppressed(desktop);
                 }
@@ -62,7 +64,7 @@ final class PreviewAudio {
             checkCancelled(cancelled);
             if (allowPreview) {
                 try {
-                    return load(MusicSources.kugouPreview(track), directory, cancelled, false);
+                    return load(MusicSources.kugouPreview(track), directory, cancelled, false, progress);
                 } catch (IOException preview) {
                     direct.addSuppressed(preview);
                 }
@@ -71,12 +73,12 @@ final class PreviewAudio {
             throw new IOException("酷狗手机直连没有完整音频。连接电脑后可用上游 musicdl 再试。", direct);
         }
         if (track.source != MusicSources.Source.BILI)
-            return load(MusicSources.resolve(track), directory, cancelled, false);
+            return load(MusicSources.resolve(track), directory, cancelled, false, progress);
 
         MusicSources.Track part = MusicSources.biliPart(track);
         IOException directFailure;
         try {
-            return load(MusicSources.resolve(part), directory, cancelled, false);
+            return load(MusicSources.resolve(part), directory, cancelled, false, progress);
         } catch (IOException error) {
             directFailure = error;
         }
@@ -84,13 +86,13 @@ final class PreviewAudio {
         Log.i("MusicdlAudio", "Bilibili audio-only transfer failed; trying web video audio.");
         IOException webFailure;
         try {
-            return load(MusicSources.resolveBiliVideo(part, false), directory, cancelled, true);
+            return load(MusicSources.resolveBiliVideo(part, false), directory, cancelled, true, progress);
         } catch (IOException error) {
             webFailure = error;
         }
         checkCancelled(cancelled);
         try {
-            return load(MusicSources.resolveBiliVideo(part, true), directory, cancelled, true);
+            return load(MusicSources.resolveBiliVideo(part, true), directory, cancelled, true, progress);
         } catch (IOException error) {
             checkCancelled(cancelled);
             IOException failure = new IOException("B 站音频和网页播放线路都失败了。可点「来源」检查原视频。", error);
@@ -100,17 +102,18 @@ final class PreviewAudio {
         }
     }
 
-    private static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled, boolean extractAudio)
+    private static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled,
+                                     boolean extractAudio, TransferProgress progress)
             throws IOException {
         checkCancelled(cancelled);
-        if (media.hls) return loadHls(media, directory, cancelled);
+        if (media.hls) return loadHls(media, directory, cancelled, progress);
         File file = File.createTempFile("musicdl-preview-", media.extension, directory);
         File incoming = file;
         boolean retained = false;
         try {
             if (extractAudio) incoming = File.createTempFile("musicdl-stream-", ".mp4", directory);
             File transfer = incoming;
-            AudioTransfer.fetch(media, transfer, cancelled, () -> {
+            AudioTransfer.fetch(media, transfer, cancelled, progress, () -> {
                 if (extractAudio) copyAacTrack(transfer, file, cancelled);
                 validate(file, media);
             });
@@ -122,12 +125,14 @@ final class PreviewAudio {
         }
     }
 
-    private static PreviewAudio loadHls(MusicSources.Media media, File directory, BooleanSupplier cancelled) throws IOException {
+    private static PreviewAudio loadHls(MusicSources.Media media, File directory, BooleanSupplier cancelled,
+                                        TransferProgress progress) throws IOException {
         File stream = File.createTempFile("musicdl-stream-", ".hls", directory);
         File audio = null;
         File kept = null;
         try {
-            PhoneSources.fetchHls(media, stream, cancelled);
+            PhoneSources.fetchHls(media, stream, cancelled, progress);
+            progress.stage("正在校验…");
             checkCancelled(cancelled);
             byte[] signature = new byte[8];
             try (DataInputStream input = new DataInputStream(new FileInputStream(stream))) { input.readFully(signature); }

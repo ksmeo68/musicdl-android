@@ -49,7 +49,7 @@ final class VoiceDraft {
         for (byte b : digest.digest()) value.append(String.format(Locale.ROOT, "%02x", b & 255));
         return SHA[i].contentEquals(value);
     }
-    void install(BooleanSupplier stopped, Consumer<String> progress) throws Exception {
+    void install(BooleanSupplier stopped, Consumer<String> progress, TransferProgress transfer) throws Exception {
         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("无法创建模型目录");
         if (folder.getUsableSpace() < LENGTHS[1] - partial(1).length() + 16000000L)
             throw new IOException("手机空间不足，请预留 260 MB");
@@ -60,8 +60,9 @@ final class VoiceDraft {
                 check(stopped);
                 try {
                     if (temp.length() < LENGTHS[i])
-                        download(HOSTS[tries % HOSTS.length] + PATH + FILES[i], temp, i, stopped, progress);
-                    progress.accept("正在校验 " + FILES[i]);
+                        download(HOSTS[tries % HOSTS.length] + PATH + FILES[i], temp, i, stopped, progress, transfer);
+                    transfer.stage("正在校验…");
+                    progress.accept(i == 0 ? "正在校验词表…" : "正在校验模型…");
                     if (!verified(temp, i, stopped)) {
                         if (temp.length() >= LENGTHS[i]) temp.delete();
                         throw new IOException("模型校验失败");
@@ -71,12 +72,18 @@ final class VoiceDraft {
                 } catch (IOException error) {
                     check(stopped);
                     if (tries == 3) throw new IOException("模型下载未完成，可稍后继续", error);
+                    transfer.stage("正在重新连接…");
                     progress.accept("连接中断，正在切换下载来源…");
                 }
             }
         }
     }
-    private void download(String source, File temp, int i, BooleanSupplier stopped, Consumer<String> progress) throws Exception {
+    private void download(String source, File temp, int i, BooleanSupplier stopped,
+                          Consumer<String> progress, TransferProgress transfer) throws Exception {
+        long base = i == 0 ? 0 : LENGTHS[0];
+        long fullSize = (long)LENGTHS[0] + LENGTHS[1];
+        transfer.bytes(base + temp.length(), fullSize);
+        progress.accept(i == 0 ? "正在下载词表…" : "正在下载离线模型…");
         HttpURLConnection http = (HttpURLConnection)new URL(source).openConnection();
         http.setConnectTimeout(10000);
         http.setReadTimeout(20000);
@@ -90,7 +97,7 @@ final class VoiceDraft {
             if (resume && !String.valueOf(http.getHeaderField("Content-Range")).startsWith("bytes " + offset + "-"))
                 throw new IOException("续传位置错误");
             long total = resume ? offset : 0;
-            long previous = 0;
+            transfer.bytes(base + total, fullSize);
             try (InputStream input = http.getInputStream(); FileOutputStream out = new FileOutputStream(temp, resume)) {
                 byte[] bytes = new byte[65536];
                 for (int n; (n = input.read(bytes)) != -1;) {
@@ -98,10 +105,7 @@ final class VoiceDraft {
                     total += n;
                     if (total > LENGTHS[i]) throw new IOException("文件长度不符");
                     out.write(bytes, 0, n);
-                    if (SystemClock.elapsedRealtime() - previous > 400) {
-                        progress.accept(i == 0 ? "正在下载词表…" : "下载模型 " + total * 100 / LENGTHS[i] + "% · " + total / 1000000 + " / 239 MB");
-                        previous = SystemClock.elapsedRealtime();
-                    }
+                    transfer.bytes(base + total, fullSize);
                 }
             }
         } finally { http.disconnect(); }

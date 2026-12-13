@@ -61,7 +61,7 @@ def save(url, headers_json, destination, cancellation):
             raise ValueError("HLS playlist is protected")
         last_map = None
         with open(destination, "wb") as output:
-            for segment in segments:
+            for index, segment in enumerate(segments, 1):
                 if segment.init_map and segment.init_map != last_map:
                     last_map = segment.init_map
                     data, _ = fetch(session, last_map.uri, last_map.byterange)
@@ -70,3 +70,4 @@ def save(url, headers_json, destination, cancellation):
                 data, _ = fetch(session, segment.uri, segment.byterange)
                 output.write(data)
                 remaining -= len(data)
+                cancellation.report(index, len(segments), output.tell())

@@ -44,6 +44,41 @@ public final class VoiceCheck extends Instrumentation {
             return ctor.newInstance(ContentUris.withAppendedId(media,c.getLong(0)).toString(),filename,"test");
         }
     }
+    private void checkProgress(Activity activity, Bundle result) throws Exception {
+        Class<?> transferClass = type("TransferProgress");
+        Constructor<?> ctor = transferClass.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        Object transfer = ctor.newInstance();
+        Constructor<?> viewCtor = type("MainActivity$DownloadView")
+            .getDeclaredConstructor(activity.getClass(),transferClass,boolean.class);
+        viewCtor.setAccessible(true);
+        android.widget.LinearLayout[] views = new android.widget.LinearLayout[1];
+        runOnMainSync(() -> {
+            try {
+                views[0] = (android.widget.LinearLayout)viewCtor.newInstance(activity,transfer,true);
+                activity.addContentView(views[0],new android.view.ViewGroup.LayoutParams(-1,-2));
+            } catch (Exception e) { throw new IllegalStateException(e); }
+        });
+        android.widget.ProgressBar bar = (android.widget.ProgressBar)field(views[0],"bar");
+        android.widget.TextView caption = (android.widget.TextView)field(views[0],"caption");
+        check(bar.isIndeterminate(),"initial state");
+        call(transfer,"bytes",0L,8000000000L);
+        SystemClock.sleep(250);
+        call(transfer,"bytes",3000000000L,8000000000L);
+        SystemClock.sleep(450);
+        check(!bar.isIndeterminate() && bar.getProgress()==37 && caption.getText().toString().contains("37%"),"known size");
+        call(transfer,"bytes",4500000L,-1L);
+        SystemClock.sleep(450);
+        check(bar.isIndeterminate() && caption.getText().toString().contains("4.5 MB"),"unknown size");
+        call(transfer,"segments",3,4,7500000L);
+        SystemClock.sleep(450);
+        check(bar.getProgress()==75 && caption.getText().toString().contains("3/4"),"segments");
+        call(transfer,"stage","正在校验…");
+        SystemClock.sleep(450);
+        check(bar.isIndeterminate() && caption.getText().toString().contains("校验"),"verification");
+        runOnMainSync(() -> ((android.view.ViewGroup)views[0].getParent()).removeView(views[0]));
+        result.putString("progress","PASS");
+    }
     @Override public void onCreate(Bundle args) { super.onCreate(args); this.args=args; start(); }
     @Override public void onStart() {
         Bundle result = new Bundle();
@@ -52,6 +87,7 @@ public final class VoiceCheck extends Instrumentation {
             Activity activity = startActivitySync(new Intent().setClassName(context,"local.musicdl.player.MainActivity")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             SystemClock.sleep(1000);
+            checkProgress(activity,result);
             Object voice = field(activity,"voice");
             BooleanSupplier no = () -> false;
             Consumer<String> progress = text -> android.util.Log.i("VoiceCheck",text);
@@ -131,15 +167,20 @@ public final class VoiceCheck extends Instrumentation {
             if ("true".equals(args.getString("download"))) {
                 File temp = new File(context.getCacheDir(),"sensevoice-test.part");
                 String[] hosts = (String[])field(voice,"HOSTS");
+                Constructor<?> progressCtor = type("TransferProgress").getDeclaredConstructor();
+                progressCtor.setAccessible(true);
+                Object transfer = progressCtor.newInstance();
                 for (int i = 0; i < 2; i++) {
                     try {
                         call(voice,"download",hosts[0]+field(voice,"PATH")+(i==0?"tokens.txt":"model.int8.onnx"),
-                            temp,i,(BooleanSupplier)() -> temp.length()>1000000,progress);
+                            temp,i,(BooleanSupplier)() -> temp.length()>1000000,progress,transfer);
                         check((Boolean)call(type("VoiceDraft"),"verified",temp,i,no),"hash");
                     } catch (RuntimeException e) {
                         if (i==0 || temp.length() <= 1000000) throw e;
                     } finally { temp.delete(); }
                 }
+                int percent = (Integer)field(call(transfer,"read"),"percent");
+                check(percent >= 0 && percent < 100, "cancelled transfer");
                 result.putString("modelDownloadProbe","PASS");
             }
             finish(-1,result);
