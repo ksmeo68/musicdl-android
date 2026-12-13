@@ -9,7 +9,7 @@ import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 
 final class MusicIcon extends Drawable {
-    enum Shape { SEARCH, FOLDER, PLAYLIST, NOTE, PLAY, PAUSE, NEXT, PREVIOUS, DOWNLOAD, MORE, LINK, DOWN, UP, BACK, DISC }
+    enum Shape { SEARCH, FOLDER, PLAYLIST, NOTE, PLAY, PAUSE, NEXT, PREVIOUS, DOWNLOAD, MORE, LINK, DOWN, UP, BACK, DISC, HEART, LIKED }
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Shape shape;
@@ -41,6 +41,16 @@ final class MusicIcon extends Drawable {
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(1.75f);
         switch (shape) {
+            case HEART: case LIKED:
+                Path heart = new Path();
+                heart.moveTo(12, 20);
+                heart.cubicTo(9, 17, 3, 13, 3, 8.6f);
+                heart.cubicTo(3, 3.5f, 9, 2, 12, 6.5f);
+                heart.cubicTo(15, 2, 21, 3.5f, 21, 8.6f);
+                heart.cubicTo(21, 13, 15, 17, 12, 20);
+                if (shape == Shape.LIKED) paint.setStyle(Paint.Style.FILL);
+                canvas.drawPath(heart, paint);
+                break;
             case SEARCH:
                 canvas.drawCircle(10.5f, 10.5f, 5.5f, paint);
                 canvas.drawLine(14.5f, 14.5f, 19.5f, 19.5f, paint);

@@ -170,10 +170,18 @@ public class MainActivity extends Activity {
     private ImageButton play;
     private ImageButton largePlay;
     private Button modeChoice, timerLabel, lyricSwitch;
+    private ImageButton heart, queueButton;
+    private ListeningLibrary listening;
+    private VoiceDraft voice;
+    private boolean showingDraft;
+    private int lyricShift;
+    private volatile boolean stopVoice;
+    private boolean voiceBusy;
+    private AlertDialog voiceDialog;
     private LyricPane lyricPane;
     private String lyricKey;
     private boolean showLyrics;
-    private int lyricRequest;
+    private volatile int lyricRequest;
     private static final int IMPORT_LYRICS = 22;
     private PlaybackService.Item importingFor;
     private ImageButton previous;
@@ -204,6 +212,8 @@ public class MainActivity extends Activity {
         desktopToken = choices.getString("desktop-token", "");
         localFolder = getSharedPreferences("local-music", MODE_PRIVATE).getString("folder", "");
         playlists = PlaylistLibrary.get(this);
+        listening = ListeningLibrary.get(this);
+        voice = new VoiceDraft(this);
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
         playerExpanded = state != null && state.getBoolean("player-expanded");
@@ -396,7 +406,7 @@ public class MainActivity extends Activity {
         playerCover.setOnClickListener(v -> toggleLyrics(true));
         FrameLayout.LayoutParams art = new FrameLayout.LayoutParams(dp(272), dp(272), Gravity.CENTER);
         stage.addView(playerCover, art);
-        lyricPane = new LyricPane(this, ms -> { if (service != null) service.seek(ms); });
+        lyricPane = new LyricPane(this, ms -> { if (service != null) service.seek(ms - lyricShift); });
         stage.addView(lyricPane, new FrameLayout.LayoutParams(-1, -1));
         LinearLayout.LayoutParams stageLayout = new LinearLayout.LayoutParams(-1, dp(164), 1f);
         stageLayout.setMargins(0, dp(12), 0, dp(16));
@@ -411,7 +421,11 @@ public class MainActivity extends Activity {
 
         playerTitle = text("", 27, INK, true);
         limitText(playerTitle, 2);
-        player.addView(playerTitle);
+        LinearLayout titleRow = row();
+        titleRow.addView(playerTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        heart = iconButton(Shape.HEART, "加入我喜欢", 25, MUTED, this::toggleHeart);
+        titleRow.addView(heart, new LinearLayout.LayoutParams(dp(46), dp(48)));
+        player.addView(titleRow);
         playerSubtitle = text("", 13, MUTED, false);
         limitText(playerSubtitle, 2);
         playerSubtitle.setPadding(0, dp(4), 0, 0);
@@ -475,6 +489,8 @@ public class MainActivity extends Activity {
         timerLabel.setTextColor(ACCENT);
         timerLabel.setSingleLine(true);
         footer.addView(timerLabel, new LinearLayout.LayoutParams(0, dp(46), 1));
+        queueButton = iconButton(Shape.PLAYLIST, "播放队列", 25, INK, this::showQueue);
+        footer.addView(queueButton, new LinearLayout.LayoutParams(dp(44), dp(48)));
         footer.addView(iconButton(Shape.MORE, "更多播放设置", 27, INK, this::showMore),
             new LinearLayout.LayoutParams(dp(48), dp(48)));
         LinearLayout.LayoutParams footerLayout = new LinearLayout.LayoutParams(-1, -2);
@@ -1066,6 +1082,12 @@ public class MainActivity extends Activity {
         heading.addView(button("歌单备份", false, this::showPlaylistBackup));
         heading.addView(button("新建歌单", true, () -> editPlaylistName(null, this::openPlaylist)));
         body.addView(heading);
+        LinearLayout quick = row();
+        quick.setPadding(0, dp(4), 0, dp(10));
+        quick.addView(button("我喜欢", false, () -> showPersonal(true)), weighted(1));
+        quick.addView(button("最近播放", false, () -> showPersonal(false)), weighted(1));
+        quick.addView(button("播放队列", false, this::showQueue), weighted(1));
+        body.addView(quick);
         body.addView(button("导入分享歌单", false, this::importPlaylist), new LinearLayout.LayoutParams(-1, -2));
         showSharedStatus();
         if (playlists.all().isEmpty()) {
@@ -1359,6 +1381,10 @@ public class MainActivity extends Activity {
         PlaybackService.Item item = songs.get(index);
         List<String> labels = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
+        labels.add("下一首播放");
+        actions.add(() -> playNext(item));
+        labels.add(listening.liked(item) ? "取消喜欢" : "加入我喜欢");
+        actions.add(() -> toggleLike(item));
         if (index > 0) {
             labels.add("上移一首");
             actions.add(() -> playlists.swapSongs(playlist, item.uri, songs.get(index - 1).uri));
@@ -1504,7 +1530,8 @@ public class MainActivity extends Activity {
         if (localError != null) summary = "无法读取本地音乐 · " + localError;
         note.setText((all ? "" : folderName(localFolder) + " · ") + summary);
         results.removeAllViews();
-        for (PlaybackService.Item item : items) {
+        for (int rowIndex = 0; rowIndex < items.size(); rowIndex++) {
+            PlaybackService.Item item = items.get(rowIndex);
             LinearLayout name = trackText(item.title, item.subtitle);
             LinearLayout entry = row();
             if (choosing) {
@@ -1519,6 +1546,13 @@ public class MainActivity extends Activity {
                 entry.addView(check, new LinearLayout.LayoutParams(dp(40), dp(48)));
             } else entry.addView(badge(Shape.NOTE, 38, PALE, MUTED), new LinearLayout.LayoutParams(dp(38), dp(38)));
             entry.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+            if (!choosing) {
+                int at = rowIndex;
+                entry.addView(iconButton(Shape.PLAY, "播放 " + item.title, 19, ACCENT,
+                    () -> playLocal(items, at)), new LinearLayout.LayoutParams(dp(40), dp(48)));
+                entry.addView(iconButton(Shape.MORE, item.title + " 的选项", 19, MUTED, () -> localOptions(item)),
+                    new LinearLayout.LayoutParams(dp(40), dp(48)));
+            }
             entry.setFocusable(true);
             entry.setOnLongClickListener(view -> {
                 toggleLocalSelection(item.uri);
@@ -1608,6 +1642,7 @@ public class MainActivity extends Activity {
         if (count > 0) {
             selectedLocal.removeAll(deletedLocal);
             playlists.removeDeletedSongs(deletedLocal);
+            listening.remove(deletedLocal);
             if (service != null) service.removeLocalTracks(deletedLocal);
             toast("已删除 " + count + " 首" + (count < pendingDeletion.size() ? "，部分歌曲未删除。" : "。"));
         } else if (deletionIndex > 0) {
@@ -1678,6 +1713,15 @@ public class MainActivity extends Activity {
 
         PlaybackService.Item item = service == null ? null : service.current();
         boolean playing = item != null && service.playing();
+        boolean available = item != null && !item.uri.isEmpty();
+        heart.setEnabled(available);
+        heart.setAlpha(available ? 1f : .35f);
+        boolean saved = available && listening.liked(item);
+        if (heart.isSelected() != saved) {
+            heart.setSelected(saved);
+            heart.setContentDescription(saved ? "取消喜欢" : "加入我喜欢");
+            heart.setImageDrawable(new MusicIcon(saved ? Shape.LIKED : Shape.HEART, dp(25), saved ? ACCENT : MUTED));
+        }
         boolean ready = item != null && service.canPlay();
         int duration = item == null ? 0 : service.duration();
         int position = item == null ? 0 : service.position();
@@ -1772,6 +1816,130 @@ public class MainActivity extends Activity {
 
 
 
+    private void toggleHeart() {
+        if (service != null && service.current() != null) toggleLike(service.current());
+    }
+
+    private void toggleLike(PlaybackService.Item song) {
+        toast(listening.toggle(song) ? "已加入我喜欢" : "已取消喜欢");
+        refreshPlayer();
+    }
+
+    private void playNext(PlaybackService.Item item) {
+        if (service == null || service.current() == null || service.current().uri.isEmpty()) {
+            playLocal(Collections.singletonList(item), 0);
+            return;
+        }
+        boolean repeat = service.mode() == PlaybackOrder.Mode.REPEAT_ONE;
+        if (!service.putNext(item)) { toast("正在播放这首歌"); return; }
+        toast(repeat ? "已退出单曲循环，下一首播放「" + item.title + "」" : "下一首播放「" + item.title + "」");
+    }
+
+    private void localOptions(PlaybackService.Item item) {
+        String liked = listening.liked(item) ? "取消喜欢" : "加入我喜欢";
+        new AlertDialog.Builder(this).setTitle(item.title)
+            .setItems(new String[]{"下一首播放", liked, "加入歌单"}, (d, i) -> {
+                if (i == 0) playNext(item);
+                else if (i == 1) toggleLike(item);
+                else chooseLocalPlaylist(Collections.singletonList(item), false);
+            }).show();
+    }
+
+    private void showPersonal(boolean likes) {
+        List<PlaybackService.Item> songs = listening.songs(likes);
+        if (songs.isEmpty()) { toast(likes ? "在播放页点爱心收藏本地歌曲。" : "还没有本地播放记录。"); return; }
+        String[] names = new String[songs.size()];
+        for (int i = 0; i < names.length; i++) names[i] = songs.get(i).title;
+        AlertDialog.Builder menu = new AlertDialog.Builder(this)
+            .setTitle((likes ? "我喜欢" : "最近播放") + " · " + names.length)
+            .setItems(names, (d, i) -> playLocal(songs, i))
+            .setPositiveButton("播放全部", (d, i) -> playLocal(songs, 0))
+            .setNegativeButton("关闭", null);
+        if (!likes) menu.setNeutralButton("清空记录", (d, i) ->
+            new AlertDialog.Builder(this).setTitle("清空最近播放？").setMessage("原音乐和歌单都会保留。")
+                .setPositiveButton("清空", (v, x) -> listening.clearHistory()).setNegativeButton("取消", null).show());
+        else menu.setNeutralButton("加入歌单", (d, i) -> chooseLocalPlaylist(songs, false));
+        AlertDialog dialog = menu.show();
+        dialog.getListView().setOnItemLongClickListener((parent, row, index, id) -> {
+            dialog.dismiss();
+            localOptions(songs.get(index));
+            return true;
+        });
+    }
+
+    private void showQueue() {
+        if (service == null) return;
+        List<PlaybackService.Item> items = service.queueSnapshot();
+        if (items.isEmpty()) { toast("播放本地歌曲或歌单后即可查看队列。"); return; }
+        int current = items.indexOf(service.current());
+        String[] names = new String[items.size()];
+        for (int i = 0; i < names.length; i++)
+            names[i] = (i == current ? "▶  " : (i + 1) + "   ") + items.get(i).title;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle("播放队列 · " + items.size() + " 首")
+            .setItems(names, (d, i) -> { if (service != null) service.jumpTo(items.get(i)); })
+            .setNegativeButton("关闭", null)
+            .setNeutralButton("最近播放", (d, i) -> showPersonal(false)).show();
+        dialog.getListView().setSelection(Math.max(0, current - 1));
+        dialog.getListView().setOnItemLongClickListener((parent, row, index, id) -> {
+            PlaybackService.Item item = items.get(index);
+            if (service == null || item == service.current()) { toast("正在播放这首歌"); return true; }
+            dialog.dismiss();
+            new AlertDialog.Builder(this).setTitle(item.title).setItems(new String[]{"下一首播放", "从队列移除"},
+                (d, i) -> {
+                    if (service == null) return;
+                    if (i == 0) playNext(item); else service.dequeue(item);
+                    showQueue();
+                }).show();
+            return true;
+        });
+    }
+
+    private int shiftFor(PlaybackService.Item item) {
+        return getSharedPreferences("lyric-shift", MODE_PRIVATE).getInt(item.speedKey, 0);
+    }
+
+    private void adjustLyrics() {
+        if (service == null || service.current() == null) return;
+        PlaybackService.Item target = service.current();
+        int original = shiftFor(target);
+        toggleLyrics(true);
+        LinearLayout box = column();
+        box.setPadding(dp(20), dp(10), dp(20), 0);
+        TextView value = text("", 17, ACCENT, true);
+        value.setGravity(Gravity.CENTER);
+        box.addView(value);
+        SeekBar slider = new SeekBar(this);
+        slider.setMax(600);
+        Runnable preview = () -> {
+            int shift = (slider.getProgress() - 300) * 100;
+            value.setText(shift == 0 ? "原始时间" : String.format(Locale.ROOT, "%s %.1f 秒",
+                shift > 0 ? "提前" : "延后", Math.abs(shift) / 1000f));
+            if (service != null && service.current() == target) lyricShift = shift;
+        };
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar bar, int i, boolean user) { preview.run(); }
+            public void onStartTrackingTouch(SeekBar bar) {}
+            public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        slider.setProgress(300 + original / 100);
+        preview.run();
+        box.addView(slider);
+        LinearLayout steps = row();
+        steps.addView(button("延后 0.2 秒", false, () -> slider.incrementProgressBy(-2)), weighted(1));
+        steps.addView(button("重置", false, () -> slider.setProgress(300)), weighted(1));
+        steps.addView(button("提前 0.2 秒", false, () -> slider.incrementProgressBy(2)), weighted(1));
+        box.addView(steps);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("歌词时间微调").setView(box)
+            .setNegativeButton("取消", null).setPositiveButton("保存", (d, i) -> {
+                getSharedPreferences("lyric-shift", MODE_PRIVATE).edit()
+                    .putInt(target.speedKey, (slider.getProgress() - 300) * 100).apply();
+            }).show();
+        dialog.setOnDismissListener(d -> {
+            if (service != null && service.current() != null) lyricShift = shiftFor(service.current());
+        });
+    }
+
     private void showMore() {
         android.app.Dialog sheet = new android.app.Dialog(this);
         sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
@@ -1785,11 +1953,21 @@ public class MainActivity extends Activity {
         String timer = service == null ? "" : service.sleepLabel();
         addSetting(menu, sheet, "定时关闭", timer.isEmpty() ? "未开启" : timer, service != null, this::timerDialog);
         addSetting(menu, sheet, "单曲倍速", hasItem ? String.format(Locale.ROOT, "%.2f×", service.speed()) : "未播放", hasItem, this::speedDialog);
+        boolean local = hasItem && !service.current().uri.isEmpty();
+        addSetting(menu, sheet, "加入歌单", "选择歌单", local, () -> {
+            if (service != null && service.current() != null)
+                chooseLocalPlaylist(Collections.singletonList(service.current()), false);
+        });
+        addSetting(menu, sheet, "歌词时间微调", "按单曲保存", hasItem, this::adjustLyrics);
+        addSetting(menu, sheet, "自动识曲找歌词", identifyLyrics() ? "已开启" : "设置", true, this::lyricSettings);
+        addSetting(menu, sheet, "手动查歌词", "校正歌名", hasItem, this::editLyricMatch);
+        addSetting(menu, sheet, "离线听写", voice.ready() ? "SenseVoice" : "按需下载", true, this::voiceSettings);
         addSetting(menu, sheet, "导入歌词", "LRC / TXT", hasItem, this::chooseLyrics);
-        addSetting(menu, sheet, "在线歌词", onlineLyrics() ? "已开启" : "未开启", true, this::lyricSettings);
         Button cancel = button("关闭", false, sheet::dismiss);
         menu.addView(cancel, new LinearLayout.LayoutParams(-1, -2));
-        sheet.setContentView(menu);
+        ScrollView scroller = new ScrollView(this);
+        scroller.addView(menu);
+        sheet.setContentView(scroller);
         android.view.Window window = sheet.getWindow();
         window.setBackgroundDrawableResource(android.R.color.transparent);
         window.setGravity(Gravity.BOTTOM);
@@ -1851,19 +2029,175 @@ public class MainActivity extends Activity {
         return getSharedPreferences("playback", MODE_PRIVATE).getBoolean("online-lyrics", false);
     }
 
-    private void lyricSettings() {
-        new AlertDialog.Builder(this).setTitle("在线歌词")
-            .setMessage("打开歌词页时，可用歌名和歌手向 LRCLIB 查询歌词，匹配结果会缓存在手机上。导入的歌词优先显示。")
-            .setPositiveButton("开启查询", (d, i) -> allowLyrics(true))
-            .setNeutralButton("仅用本地", (d, i) -> allowLyrics(false))
-            .setNegativeButton("取消", null).show();
+    private boolean identifyLyrics() {
+        return onlineLyrics() && getSharedPreferences("playback", MODE_PRIVATE).getBoolean("lyric-fingerprint", false);
     }
 
-    private void allowLyrics(boolean allowed) {
-        getSharedPreferences("playback", MODE_PRIVATE).edit().putBoolean("online-lyrics", allowed).apply();
-        lyricKey = null;
-        lyricRequest++;
-        refreshPlayer();
+    private void lyricSettings() {
+        String[] levels = {"仅本地歌词和缓存", "按歌名和歌手查询", "自动匹配，找不到时识别音频"};
+        LinearLayout layout = column();
+        layout.setPadding(dp(22), dp(8), dp(22), dp(8));
+        TextView notice = text("打开歌词页时，联网查询会把歌名和歌手发给 LRCLIB。选择自动匹配后，匹配失败时会从本地歌曲提取约 9 秒的音频指纹，发给 Shazam 识别。原音频留在手机。", 13, MUTED, false);
+        layout.addView(notice);
+        android.widget.RadioGroup group = new android.widget.RadioGroup(this);
+        for (int i = 0; i < levels.length; i++) {
+            android.widget.RadioButton choice = new android.widget.RadioButton(this);
+            choice.setId(100 + i);
+            choice.setText(levels[i]);
+            choice.setTextSize(15);
+            choice.setMinHeight(dp(48));
+            group.addView(choice);
+        }
+        group.check(identifyLyrics() ? 102 : onlineLyrics() ? 101 : 100);
+        layout.addView(group);
+        new AlertDialog.Builder(this).setTitle("自动识曲找歌词").setView(layout)
+            .setPositiveButton("保存", (d, i) -> {
+                int level = group.getCheckedRadioButtonId() - 100;
+                getSharedPreferences("playback", MODE_PRIVATE).edit()
+                    .putBoolean("online-lyrics", level > 0).putBoolean("lyric-fingerprint", level == 2).apply();
+                lyricKey = null;
+                lyricRequest++;
+                refreshPlayer();
+            }).setNegativeButton("取消", null).show();
+    }
+
+    private void editLyricMatch() {
+        PlaybackService.Item song = service == null ? null : service.current();
+        if (song == null) return;
+        LinearLayout form = column();
+        form.setPadding(dp(20), dp(10), dp(20), 0);
+        EditText name = new EditText(this), artist = new EditText(this);
+        name.setHint("歌名");
+        artist.setHint("歌手（可选）");
+        name.setSingleLine();
+        artist.setSingleLine();
+        String[] parts = song.title.split(" - ", 2);
+        name.setText(parts[parts.length - 1]);
+        if (parts.length == 2) artist.setText(parts[0]);
+        name.setSelectAllOnFocus(true);
+        form.addView(name);
+        form.addView(artist);
+        form.addView(text("仅本次向 LRCLIB 发送上面的内容，按时长筛选版本。保留原文件和导入的歌词。", 13, MUTED, false));
+        new AlertDialog.Builder(this).setTitle("手动查歌词").setView(form)
+            .setNegativeButton("取消", null).setPositiveButton("查询", (d, i) -> {
+                if (service == null || service.current() != song) { toast("歌曲已切换"); return; }
+                String title = name.getText().toString().trim(), singer = artist.getText().toString().trim();
+                if (title.isEmpty() || title.length() > 160 || singer.length() > 160) {
+                    toast("请填写歌名，每项限 160 字"); return;
+                }
+                int seconds = service.duration() / 1000;
+                int request = ++lyricRequest;
+                lyricKey = song.speedKey;
+                lyricShift = shiftFor(song);
+                showingDraft = false;
+                lyricPane.notice("正在查找歌词…", "", null);
+                toggleLyrics(true);
+                workers.execute(() -> {
+                    try {
+                        Lyrics match = Lyrics.lookup(this, song, title, singer, seconds);
+                        onMain(() -> {
+                            if (request != lyricRequest) return;
+                            if (match != null) lyricPane.display(match);
+                            else lyricPane.notice("没有找到歌名和时长相符的版本", "修改查询", this::editLyricMatch);
+                        });
+                    } catch (Exception error) {
+                        onMain(() -> {
+                            if (request == lyricRequest)
+                                lyricPane.notice("在线查询暂时不可用", "重新查询", this::editLyricMatch);
+                        });
+                    }
+                });
+            }).show();
+    }
+
+    private void voiceSettings() {
+        if (voiceBusy) { toast("已有听写任务在进行"); return; }
+        PlaybackService.Item song = service == null ? null : service.current();
+        boolean local = song != null && song.uri.startsWith("content://");
+        boolean ready = voice.ready();
+        AlertDialog.Builder menu = new AlertDialog.Builder(this).setTitle("SenseVoice Small")
+            .setMessage((ready ? "模型已就绪，可离线听写。" : "首次需下载约 239 MB 模型，建议使用 Wi-Fi。中断后可以续传。")
+                + "\n\n只处理你选择的本地音频。结果是按片段计时的草稿，伴奏和混音可能造成误识别。仅用于你有权处理的音频。"
+                + (local ? "\n\n当前歌曲 · " + song.title : "\n\n先播放本地歌曲，再开始听写。"))
+            .setNegativeButton("返回", null);
+        if (local && Lyrics.hasDraft(this, song)) {
+            if (!showingDraft || !song.speedKey.equals(lyricKey)) {
+                menu.setNegativeButton("查看草稿", (d, i) -> {
+                    if (service == null || service.current() != song) { toast("歌曲已切换"); return; }
+                    try {
+                        Lyrics saved = Lyrics.readDraft(this, song);
+                        ++lyricRequest;
+                        lyricKey = song.speedKey;
+                        lyricShift = shiftFor(song);
+                        showingDraft = true;
+                        lyricPane.display(saved);
+                        toggleLyrics(true);
+                    } catch (java.io.IOException e) { toast("草稿无法读取"); }
+                });
+            }
+            menu.setPositiveButton("移除草稿", (d, i) -> {
+                new AlertDialog.Builder(this).setTitle("移除这首歌的听写草稿？")
+                    .setNegativeButton("取消", null).setPositiveButton("移除", (v, k) -> {
+                        if (Lyrics.discardDraft(this, song)) { lyricKey = null; lyricRequest++; refreshPlayer(); }
+                        else toast("草稿移除失败");
+                    }).show();
+            });
+        } else if (local || !ready) {
+            menu.setPositiveButton(ready ? "开始听写" : local ? "下载并听写" : "下载模型",
+                (d, i) -> startVoice(local ? song : null));
+        }
+        if (ready) menu.setNeutralButton("删除模型", (d, i) -> new AlertDialog.Builder(this)
+            .setTitle("移除离线模型？").setMessage("已有听写草稿会保留。")
+            .setPositiveButton("删除", (v, k) -> toast(voice.clear() ? "离线模型已删除" : "未能完全删除"))
+            .setNegativeButton("取消", null).show());
+        menu.show();
+    }
+
+    private void startVoice(PlaybackService.Item item) {
+        if (voiceBusy) return;
+        voiceBusy = true;
+        stopVoice = false;
+        int duration = service == null ? 0 : service.duration();
+        voiceDialog = new AlertDialog.Builder(this).setTitle("离线听写")
+            .setMessage("正在准备…").setCancelable(false).setNegativeButton("取消", null).show();
+        voiceDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
+            stopVoice = true;
+            voiceDialog.setMessage("正在停止…");
+            v.setEnabled(false);
+        });
+        Consumer<String> progress = value -> onMain(() -> {
+            if (voiceDialog != null && !stopVoice) voiceDialog.setMessage(value);
+        });
+        workers.execute(() -> {
+            try {
+                if (!voice.ready()) voice.install(() -> stopVoice, progress);
+                Lyrics draft = item == null ? null : voice.run(this, item, duration, () -> stopVoice, progress);
+                onMain(() -> {
+                    if (draft == null) { toast("离线模型已就绪"); return; }
+                    if (service == null || service.current() == null || !service.current().speedKey.equals(item.speedKey)) {
+                        toast("已保存「" + item.title + "」的听写草稿");
+                        return;
+                    }
+                    ++lyricRequest;
+                    lyricKey = item.speedKey;
+                    lyricShift = shiftFor(item);
+                    showingDraft = true;
+                    lyricPane.display(draft);
+                    toggleLyrics(true);
+                    toast("已生成分段听写草稿，原歌词仍保留");
+                });
+            } catch (Exception | LinkageError | OutOfMemoryError error) {
+                String reason = stopVoice ? "已停止" : error instanceof java.io.IOException
+                    ? message((Exception)error) : "无法启动听写，请检查剩余内存和模型文件。";
+                onMain(() -> toast(reason));
+            } finally {
+                onMain(() -> {
+                    voiceBusy = false;
+                    if (voiceDialog != null) voiceDialog.dismiss();
+                    voiceDialog = null;
+                });
+            }
+        });
     }
 
     private void chooseLyrics() {
@@ -1885,6 +2219,8 @@ public class MainActivity extends Activity {
                     if (service == null || service.current() == null || !target.speedKey.equals(service.current().speedKey)) return;
                     lyricRequest++;
                     lyricKey = target.speedKey;
+                    lyricShift = shiftFor(target);
+                    showingDraft = false;
                     lyricPane.display(lyrics);
                     toggleLyrics(true);
                 });
@@ -1901,6 +2237,9 @@ public class MainActivity extends Activity {
     }
 
     private void updateLyrics(PlaybackService.Item item, int position, int duration) {
+        if (item == null || !item.speedKey.equals(lyricKey)) {
+            if (lyricKey != null && !lyricKey.isEmpty()) { lyricRequest++; lyricKey = null; showingDraft = false; }
+        }
         if (!playerExpanded || !showLyrics || !visible) return;
         if (item == null) {
             if (!"".equals(lyricKey)) {
@@ -1916,27 +2255,46 @@ public class MainActivity extends Activity {
                 return;
             }
             lyricKey = item.speedKey;
+            lyricShift = shiftFor(item);
+            showingDraft = false;
             int request = ++lyricRequest;
             boolean online = onlineLyrics();
+            boolean local = item.uri.startsWith("content://");
+            boolean identify = local && identifyLyrics();
             lyricPane.notice("正在查找歌词…", "", null);
             workers.execute(() -> {
-                try {
-                    Lyrics lyrics = Lyrics.load(this, item, duration / 1000, online);
+                Lyrics found = null;
+                boolean failed = false;
+                try { found = Lyrics.load(this, item, duration / 1000, online); }
+                catch (Exception error) { failed = true; }
+                if (request != lyricRequest) return;
+                if (found == null && identify) {
                     onMain(() -> {
-                        if (request != lyricRequest) return;
-                        if (lyrics != null) lyricPane.display(lyrics);
-                        else if (!online) lyricPane.notice("还没有本地歌词\n也可以从右下角「···」导入", "查找在线歌词", this::lyricSettings);
-                        else lyricPane.notice("没找到这个版本的歌词", "导入本地歌词", this::chooseLyrics);
+                        if (request == lyricRequest) lyricPane.notice("正在识别本地音频…", "", null);
                     });
-                } catch (Exception e) {
-                    onMain(() -> {
-                        if (request == lyricRequest)
-                            lyricPane.notice("暂时无法获取歌词", "重新加载", () -> { lyricKey = null; refreshPlayer(); });
-                    });
+                    try { found = Lyrics.byAudio(this, item, duration / 1000, () -> request != lyricRequest); }
+                    catch (Exception error) { failed = true; }
                 }
+                Lyrics lyrics = found;
+                boolean error = failed;
+                onMain(() -> {
+                    if (request != lyricRequest) return;
+                    if (lyrics != null) {
+                        showingDraft = lyrics.draft;
+                        lyricPane.display(lyrics);
+                    } else if (!online || (local && !identify)) {
+                        lyricPane.notice((online ? "歌名未匹配到歌词" : "还没有本地歌词") + "\n也可以从右下角「···」离线听写或导入",
+                            "设置自动识曲", this::lyricSettings);
+                    } else if (local) {
+                        lyricPane.notice(error ? "在线匹配暂时不可用" : "没找到这个版本的歌词",
+                            "试试离线听写", this::voiceSettings);
+                    } else lyricPane.notice("暂时没有匹配歌词，下载后可识别音频", "重新查找",
+                        () -> { lyricKey = null; refreshPlayer(); });
+                });
             });
         }
-        lyricPane.progress(position);
+        if (showingDraft) changeText(playerSubtitle, "AI 听写草稿 · 分段时间仅供参考");
+        lyricPane.progress(Math.max(0, position + lyricShift));
     }
 
     private void speedDialog() {
@@ -2159,6 +2517,9 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         dead = true;
+        stopVoice = true;
+        lyricRequest++;
+        if (voiceDialog != null) voiceDialog.dismiss();
         previewRequest++;
         if (preparedAudio != null) { preparedAudio.release(); preparedAudio = null; }
         if (bound) unbindService(connection);

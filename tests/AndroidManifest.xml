@@ -3,4 +3,5 @@
     <application android:label="Playlist share check"/>
     <instrumentation android:name=".PlaylistShareCheck" android:targetPackage="local.musicdl.player"/>
     <instrumentation android:name=".PlayerCheck" android:targetPackage="local.musicdl.player"/>
+    <instrumentation android:name=".VoiceCheck" android:targetPackage="local.musicdl.player"/>
 </manifest>

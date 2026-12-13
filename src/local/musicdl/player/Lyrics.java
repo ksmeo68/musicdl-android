@@ -120,12 +120,42 @@ final class Lyrics {
         }
     }
 
+    private static File transcript(Context context, PlaybackService.Item item) {
+        return new File(storage(context, item, true).getPath() + ".speech");
+    }
+
+    boolean draft;
+    static Lyrics saveDraft(Context context, PlaybackService.Item item, String text) throws IOException {
+        Lyrics result = parse(text);
+        result.draft = true;
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX) throw new IOException("听写结果太长");
+        write(transcript(context, item), text);
+        return result;
+    }
+
+    static boolean discardDraft(Context context, PlaybackService.Item item) {
+        return transcript(context, item).delete();
+    }
+
+    static boolean hasDraft(Context context, PlaybackService.Item item) {
+        return transcript(context, item).isFile();
+    }
+
+    static Lyrics readDraft(Context context, PlaybackService.Item item) throws IOException {
+        try (InputStream input = new AtomicFile(transcript(context, item)).openRead()) {
+            Lyrics result = parse(read(input, MAX));
+            result.draft = true;
+            return result;
+        }
+    }
+
     static Lyrics load(Context context, PlaybackService.Item item, int seconds, boolean online) throws Exception {
         for (boolean local : new boolean[]{true, false}) {
             File file = storage(context, item, local);
             if (file.isFile()) try (InputStream in = new AtomicFile(file).openRead()) { return parse(read(in, MAX)); }
             catch (IOException ignored) {}
         }
+        if (hasDraft(context, item)) try { return readDraft(context, item); } catch (IOException ignored) {}
         if (!online) return null;
         String title = item.title, artist = "";
         String[] fields = item.subtitle.split(" · ");
@@ -146,6 +176,18 @@ final class Lyrics {
             title = names[1];
         }
         if (title.length() > 160 || title.contains("://") || title.contains("\\")) return null;
+        return lookup(context, item, title, artist, seconds);
+    }
+
+    static Lyrics byAudio(Context context, PlaybackService.Item item, int seconds,
+                          java.util.function.BooleanSupplier cancelled) throws Exception {
+        short[] pcm = AudioSamples.fingerprint(context, item.uri, seconds * 1000, cancelled);
+        SongRecognition.Match result = SongRecognition.recognize(pcm, cancelled);
+        if (result == null || cancelled.getAsBoolean()) return null;
+        return lookup(context, item, result.title, result.artist, seconds);
+    }
+
+    static synchronized Lyrics lookup(Context context, PlaybackService.Item item, String title, String artist, int seconds) throws Exception {
         String text = find(title, artist, seconds);
         if (text == null) return null;
         Lyrics result = parse(text);
@@ -169,7 +211,7 @@ final class Lyrics {
         HttpURLConnection http = (HttpURLConnection)new URL("https://lrclib.net/api/search?" + query).openConnection();
         http.setConnectTimeout(5500);
         http.setReadTimeout(8000);
-        http.setRequestProperty("User-Agent", "musicdl-Android/1.8.5");
+        http.setRequestProperty("User-Agent", "musicdl-Android/1.9.0");
         http.setInstanceFollowRedirects(false);
         try {
             int code = http.getResponseCode();

@@ -221,6 +221,39 @@ public class PlaybackService extends Service {
         startItem(queue.get(index), null);
     }
 
+    List<Item> queueSnapshot() {
+        List<Item> items = new ArrayList<>();
+        for (int at : order.displayOrder()) items.add(queue.get(at));
+        return items;
+    }
+
+    void jumpTo(Item song) {
+        int at = queue.indexOf(song);
+        if (at < 0) return;
+        order.select(at);
+        startItem(song, null);
+    }
+
+    boolean putNext(Item song) {
+        if (queue.isEmpty() || current == null || song.uri.equals(current.uri)) return false;
+        queue.removeIf(item -> item.uri.equals(song.uri));
+        int at = queue.indexOf(current);
+        queue.add(at + 1, song);
+        if (mode() == PlaybackOrder.Mode.REPEAT_ONE) setMode(PlaybackOrder.Mode.SEQUENTIAL);
+        order.reset(queue.size(), at);
+        order.preferNext(at + 1);
+        bookmarkDirty = true;
+        checkpoint();
+        return true;
+    }
+
+    void dequeue(Item song) {
+        if (current == song || queue.isEmpty() || !queue.remove(song)) return;
+        order.reset(queue.size(), queue.indexOf(current));
+        bookmarkDirty = true;
+        checkpoint();
+    }
+
     void removeLocalTracks(Set<String> deleted) {
         if (current == null || queue.isEmpty()) return;
         if (deleted.contains(current.uri)) {
@@ -338,6 +371,7 @@ public class PlaybackService extends Service {
         }
         try { player.start(); applySpeed(); status = ""; }
         catch (IllegalStateException error) { playbackError("手机播放器没有开始播放，请再试一次。"); return; }
+        ListeningLibrary.get(this).remember(current);
         updateSession();
     }
 

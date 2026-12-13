@@ -30,6 +30,16 @@ $env:ANDROID_SDK_ROOT = $Sdk
 $env:MUSICDL_BUILD_PYTHON = $Python
 $env:PATH = "$(Join-Path $Jdk 'bin');$env:PATH"
 
+$runtime = 'sherpa-onnx-static-link-onnxruntime-1.13.8.aar'
+$env:MUSICDL_SHERPA_AAR = Join-Path $WorkRoot $runtime
+if (-not (Test-Path -LiteralPath $env:MUSICDL_SHERPA_AAR)) {
+  if ($Offline) { throw "Missing verified Android runtime in WorkRoot: $runtime" }
+  Invoke-WebRequest -Uri "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/$runtime" -OutFile $env:MUSICDL_SHERPA_AAR
+}
+if ((Get-FileHash -LiteralPath $env:MUSICDL_SHERPA_AAR).Hash -ne 'b22c3fc1b6a45666d28892bb2f7694beeb77a8362d7ebd77c1a5431ec9435471') {
+  throw 'sherpa-onnx runtime checksum mismatch'
+}
+
 New-Item -ItemType Directory -Path $javaTemp -Force | Out-Null
 $inputs = 'settings.gradle', 'build.gradle', 'gradle.properties', 'AndroidManifest.xml', 'src', 'res', 'assets', 'phone'
 foreach ($inputPath in $inputs) {
