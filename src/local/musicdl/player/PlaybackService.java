@@ -36,6 +36,11 @@ public class PlaybackService extends Service {
     private static final String PREVIOUS = "local.musicdl.player.PREVIOUS";
     private static final String CLOSE = "local.musicdl.player.CLOSE";
     private static final int NOTIFICATION = 27;
+    // The two sliders use integer hundredths. One tick is 1% or 0.01x.
+    static final int MAX_VOLUME = 300;
+    static final int MIN_SPEED = 10;
+    static final int MAX_SPEED = 400;
+    private static final String SPEED_UNSUPPORTED = "当前设备不支持已保存的倍速，请重新调整。";
     private static final AudioAttributes AUDIO = new AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
 
@@ -61,6 +66,7 @@ public class PlaybackService extends Service {
     private AudioFocusRequest focus;
     private MediaPlayer player;
     private android.media.audiofx.LoudnessEnhancer boost;
+    private float appliedSpeed = 1f;
     private List<Item> queue = Collections.emptyList();
     private final PlaybackOrder order = new PlaybackOrder();
     private Item current;
@@ -417,7 +423,15 @@ public class PlaybackService extends Service {
             updateSession();
             return;
         }
-        try { player.start(); pausedByTimer = false; applySpeed(); status = ""; }
+        try {
+            player.start();
+            pausedByTimer = false;
+            status = "";
+            if (!applySpeed(speed())) {
+                applySpeed(1f);
+                status = SPEED_UNSUPPORTED;
+            }
+        }
         catch (IllegalStateException error) { playbackError("手机播放器没有开始播放，请再试一次。"); return; }
         ListeningLibrary.get(this).remember(current);
         updateSession();
@@ -469,7 +483,7 @@ public class PlaybackService extends Service {
     }
 
     boolean applyVolume(int value) {
-        if (!canPlay() || value < 0 || value > 150) return false;
+        if (!canPlay() || value < 0 || value > MAX_VOLUME) return false;
         float level = Math.min(value, 100) / 100f;
         try {
             player.setVolume(level, level);
@@ -487,18 +501,41 @@ public class PlaybackService extends Service {
         return current == null ? 1f : getSharedPreferences("track-speeds", MODE_PRIVATE).getFloat(current.speedKey, 1f);
     }
 
-    void saveSpeed(float speed) {
-        if (current == null || !Float.isFinite(speed) || speed < .5f || speed > 2f) return;
-        getSharedPreferences("track-speeds", MODE_PRIVATE).edit().putFloat(current.speedKey, speed).apply();
-        if (playing()) applySpeed();
+    boolean saveSpeed(int ticks) {
+        if (current == null || ticks < MIN_SPEED || ticks > MAX_SPEED) return false;
+        float value = ticks / 100f;
+        if (playing() && !applySpeed(value)) return false;
+        getSharedPreferences("track-speeds", MODE_PRIVATE).edit().putFloat(current.speedKey, value).apply();
+        if (SPEED_UNSUPPORTED.equals(status)) status = "";
         updateSession();
+        return true;
     }
 
-    private void applySpeed() {
-        if (player == null) return;
+    boolean previewSpeed(int ticks) {
+        // Non-zero PlaybackParams would resume a paused MediaPlayer.
+        if (ticks < MIN_SPEED || ticks > MAX_SPEED) return false;
+        return !playing() || applySpeed(ticks / 100f);
+    }
+
+    private boolean applySpeed(float value) {
+        if (!canPlay() || !Float.isFinite(value) || value < MIN_SPEED / 100f || value > MAX_SPEED / 100f)
+            return false;
         try {
-            player.setPlaybackParams(new PlaybackParams().allowDefaults().setSpeed(speed()).setPitch(1f));
+            PlaybackParams params = new PlaybackParams().allowDefaults().setSpeed(value).setPitch(1f)
+                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_FAIL);
+            player.setPlaybackParams(params);
+            float actual = player.getPlaybackParams().getSpeed();
+            if (Math.abs(actual - value) < .005f) {
+                appliedSpeed = actual;
+                return true;
+            }
+        } catch (IllegalArgumentException | IllegalStateException unsupported) {
+            // Some devices reject outlying values or silently clamp the rate.
+        }
+        try {
+            player.setPlaybackParams(new PlaybackParams().allowDefaults().setSpeed(appliedSpeed).setPitch(1f));
         } catch (IllegalArgumentException | IllegalStateException ignored) {}
+        return false;
     }
 
     Item current() { return current; }
@@ -531,7 +568,7 @@ public class PlaybackService extends Service {
         session.setPlaybackState(new PlaybackState.Builder().setActions(
             PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE |
             PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS |
-            PlaybackState.ACTION_STOP).setState(playerState, position(), playing() ? speed() : 0f, SystemClock.elapsedRealtime()).build());
+            PlaybackState.ACTION_STOP).setState(playerState, position(), playing() ? appliedSpeed : 0f, SystemClock.elapsedRealtime()).build());
         getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
         checkpoint();
         updateWidget();
@@ -577,6 +614,7 @@ public class PlaybackService extends Service {
 
     private void releasePlayer() {
         ready = false;
+        appliedSpeed = 1f;
         if (boost != null) { boost.release(); boost = null; }
         if (player != null) { player.release(); player = null; }
     }

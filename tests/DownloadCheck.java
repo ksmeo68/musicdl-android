@@ -81,7 +81,8 @@ public final class DownloadCheck extends Instrumentation {
     }
     private View find(View v, String label) {
         if (label.contentEquals(v.getContentDescription()==null ? "" : v.getContentDescription())
-                || (!label.equals("单曲音量") && v instanceof TextView && label.contentEquals(((TextView)v).getText()))) return v;
+                || (!label.equals("单曲音量") && !label.equals("单曲倍速")
+                    && v instanceof TextView && label.contentEquals(((TextView)v).getText()))) return v;
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup)v;
             for(int i=0;i<group.getChildCount();i++) {
@@ -155,6 +156,97 @@ public final class DownloadCheck extends Instrumentation {
         check(ui(() -> (int)call(player,"volume"))==37,"cancel volume");
         check(volume==manager.getStreamVolume(AudioManager.STREAM_MUSIC),"system volume changed");
         results.putString("volume","PASS: 37%, 100%, 37%, cancel, system volume");
+    }
+
+    private void rateIs(Object service, int ticks) {
+        android.media.MediaPlayer mp = (android.media.MediaPlayer)field(service,"player");
+        int actual = Math.round(mp.getPlaybackParams().getSpeed()*100);
+        check(actual==ticks,"expected rate " + ticks + ", got " + actual);
+    }
+
+    private void fineTune(Activity a, List<?> songs, Bundle results) {
+        Object service = field(a,"service");
+        play(a,service,songs,0,37);
+        ui(() -> call(a,"volumeDialog"));
+        waitForIdleSync();
+        int max = ui(() -> {
+            SeekBar v = (SeekBar)find("单曲音量");
+            check(v.getMin()==0 && (v.getMax()==100 || v.getMax()==300),"volume range");
+            find("+1%").performClick();
+            check(v.getProgress()==38,"volume up");
+            find("−1%").performClick();
+            check(v.getProgress()==37,"volume down");
+            v.setProgress(0);
+            check(!find("−1%").isEnabled(),"volume min");
+            int limit = v.getMax();
+            v.setProgress(limit);
+            check(!find("+1%").isEnabled() && v.getProgress()==limit,"volume max");
+            if (limit==300) {
+                android.media.audiofx.LoudnessEnhancer boost =
+                    (android.media.audiofx.LoudnessEnhancer)field(service,"boost");
+                check(boost.getEnabled() && Math.abs(boost.getTargetGain()-954)<2,"boost gain");
+            }
+            find("原音量").performClick();
+            check(v.getProgress()==100,"volume reset");
+            find("取消").performClick();
+            return limit;
+        });
+        waitForIdleSync();
+        results.putString("fineVolume","PASS: 0-"+max+"%, +/-1%, reset");
+        ui(() -> call(a,"speedDialog"));
+        waitForIdleSync();
+        ui(() -> {
+            SeekBar s = (SeekBar)find("单曲倍速");
+            check(s.getMin()==10 && s.getMax()==400 && s.getProgress()==100,"speed range");
+            Button up = (Button)find("+0.01×");
+            for (int i=0; i<10; i++) up.performClick();
+            check(s.getProgress()==110,"ten taps");
+            find("−0.01×").performClick();
+            check(s.getProgress()==109,"speed down");
+            rateIs(service,109);
+            s.setProgress(10);
+            check(!find("−0.01×").isEnabled(),"speed min");
+            rateIs(service,10);
+            s.setProgress(400);
+            check(!up.isEnabled(),"speed max");
+            rateIs(service,400);
+            find("恢复 1×").performClick();
+            rateIs(service,100);
+            s.setProgress(237);
+            return find("保存倍速").performClick();
+        });
+        waitForIdleSync();
+        ui(() -> { rateIs(service,237); return null; });
+        play(a,service,songs,1,100);
+        ui(() -> { rateIs(service,100); return null; });
+        play(a,service,songs,0,37);
+        ui(() -> { rateIs(service,237); return call(a,"speedDialog"); });
+        waitForIdleSync();
+        ui(() -> {
+            ((SeekBar)find("单曲倍速")).setProgress(31);
+            rateIs(service,31);
+            return find("取消").performClick();
+        });
+        waitForIdleSync();
+        ui(() -> {
+            rateIs(service,237);
+            call(service,"toggle");
+            return call(a,"speedDialog");
+        });
+        waitForIdleSync();
+        ui(() -> {
+            ((SeekBar)find("单曲倍速")).setProgress(23);
+            return find("保存倍速").performClick();
+        });
+        waitForIdleSync();
+        ui(() -> {
+            check(!(boolean)call(service,"playing"),"editing speed resumed playback");
+            call(service,"toggle");
+            rateIs(service,23);
+            check(!(boolean)call(service,"saveSpeed",9) && !(boolean)call(service,"saveSpeed",401),"speed bounds");
+            return null;
+        });
+        results.putString("fineSpeed","PASS: 0.10-4.00x, +/-0.01x, cancel, reset, switch songs, edit while paused");
     }
 
     @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
@@ -263,6 +355,7 @@ public final class DownloadCheck extends Instrumentation {
             check(field(ordered.get(0),"title").equals(prefix+"A") && ((String[])field(repair,"errors"))[0]==null,"order");
             result.putString("repair","PASS: restored previous position, cleared failure");
             volume(activity,songs,result);
+            fineTune(activity,songs,result);
             finish(-1,result);
         } catch(Throwable e) {
             result.putString("error",android.util.Log.getStackTraceString(e));

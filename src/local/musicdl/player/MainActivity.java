@@ -2403,95 +2403,124 @@ public class MainActivity extends Activity {
         lyricPane.progress(Math.max(0, position + lyricShift));
     }
 
-    private void volumeDialog() {
-        if (service == null || service.current() == null || !service.canPlay()) return;
+    private void volumeDialog() { trackAdjustment(true); }
+    private void speedDialog() { trackAdjustment(false); }
+
+    private static String adjustmentLabel(boolean volume, int ticks) {
+        return volume ? ticks + "%" : String.format(Locale.ROOT, "%.2f×", ticks / 100f);
+    }
+
+    private void trackAdjustment(boolean volume) {
+        if (service == null || service.current() == null || (volume && !service.canPlay())) return;
         PlaybackService.Item song = service.current();
+        String heading = volume ? "单曲音量" : "单曲倍速";
         LinearLayout controls = column();
         controls.setPadding(dp(22), dp(6), dp(22), dp(6));
         TextView title = text(song.title, 14, MUTED, false);
         limitText(title, 2);
         controls.addView(title);
-        TextView value = text("", 26, ACCENT, true);
-        value.setGravity(Gravity.CENTER);
-        controls.addView(value);
         SeekBar bar = new SeekBar(this);
-        bar.setContentDescription("单曲音量");
-        bar.setMax(service.canBoost() ? 150 : 100);
+        bar.setContentDescription(heading);
+        bar.setMin(volume ? 0 : PlaybackService.MIN_SPEED);
+        bar.setMax(volume ? (service.canBoost() ? PlaybackService.MAX_VOLUME : 100) : PlaybackService.MAX_SPEED);
+        bar.setKeyProgressIncrement(1);
         bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
         bar.setThumbTintList(ColorStateList.valueOf(ACCENT));
-        bar.setProgress(service.volume());
-        value.setText(bar.getProgress() + "%");
-        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar v, int n, boolean user) {
-                value.setText(n + "%");
-                if (service != null && service.current() == song && service.canPlay() &&
-                        !service.applyVolume(n) && n > 100) {
-                    v.setMax(100);
-                    v.setProgress(100);
-                    toast("当前设备不支持音量增强");
-                }
-            }
-            public void onStartTrackingTouch(SeekBar v) {}
-            public void onStopTrackingTouch(SeekBar v) {}
-        });
-        controls.addView(bar);
-        LinearLayout steps = row();
-        steps.addView(button("−5%", false, () -> bar.incrementProgressBy(-5)), weighted(1));
-        steps.addView(button("原音量", false, () -> bar.setProgress(100)), weighted(1));
-        steps.addView(button("+5%", false, () -> bar.incrementProgressBy(5)), weighted(1));
-        controls.addView(steps);
-        TextView note = hint();
-        note.setText("拖动可试听，只对这首歌生效。100% 为原音量，手机系统音量保持不变。"
-            + (bar.getMax() > 100 ? "增强音量可能影响音质。" : ""));
-        controls.addView(note);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("单曲音量").setView(controls)
-            .setNegativeButton("取消", null).setPositiveButton("保存音量", (d, i) -> {
-                getSharedPreferences("track-volume", MODE_PRIVATE).edit().putInt(song.speedKey, bar.getProgress()).apply();
-                toast("已保存单曲音量 " + bar.getProgress() + "%");
-            }).show();
-        dialog.setOnDismissListener(d -> {
-            if (service != null && service.current() != null && service.current().speedKey.equals(song.speedKey))
-                service.applyVolume(service.volume());
-        });
-    }
-
-    private void speedDialog() {
-        if (service == null || service.current() == null) return;
-        String currentKey = service.current().speedKey;
-        LinearLayout controls = column();
-        controls.setPadding(dp(20), dp(6), dp(20), dp(6));
-        TextView value = text(String.format(Locale.ROOT, "%.2f×", service.speed()), 23, ACCENT, true);
+        bar.setProgress(volume ? service.volume() : Math.round(service.speed() * 100));
+        TextView value = text("", 28, ACCENT, true);
         value.setGravity(Gravity.CENTER);
         controls.addView(value);
-        SeekBar speeds = new SeekBar(this);
-        speeds.setMax(30);
-        speeds.setProgress(Math.round((service.speed() - 0.5f) * 20));
-        controls.addView(speeds);
-        speeds.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar bar, int progress, boolean user) {
-                value.setText(String.format(Locale.ROOT, "%.2f×", .5f + progress / 20f));
-            }
-            @Override public void onStartTrackingTouch(SeekBar bar) {}
-            @Override public void onStopTrackingTouch(SeekBar bar) {}
-        });
-        TextView explanation = hint();
-        explanation.setText("只记住当前这首歌的倍速，下次播放自动应用。");
-        controls.addView(explanation);
-        new AlertDialog.Builder(this).setTitle(service.current().title + " · 倍速").setView(controls)
-            .setNegativeButton("取消", null)
-            .setNeutralButton("恢复 1×", (dialog, which) -> writeSpeed(currentKey, 1f))
-            .setPositiveButton("保存倍速", (dialog, which) -> writeSpeed(currentKey, .5f + speeds.getProgress() / 20f))
-            .show();
-    }
-
-    private void writeSpeed(String trackKey, float value) {
-        if (service != null && service.current() != null && service.current().speedKey.equals(trackKey)) {
-            service.saveSpeed(value);
-            refreshPlayer();
-        } else {
-            getSharedPreferences("track-speeds", MODE_PRIVATE).edit().putFloat(trackKey, value).apply();
+        controls.addView(bar);
+        LinearLayout range = row();
+        range.setPadding(dp(10), 0, dp(10), dp(12));
+        range.addView(text(adjustmentLabel(volume, bar.getMin()), 12, MUTED, false), weighted(1));
+        TextView upper = text("", 12, MUTED, false);
+        upper.setGravity(Gravity.END);
+        range.addView(upper, weighted(1));
+        controls.addView(range);
+        LinearLayout steps = row();
+        Button less = button(volume ? "−1%" : "−0.01×", false, () -> bar.incrementProgressBy(-1));
+        Button reset = button(volume ? "原音量" : "恢复 1×", false, () -> bar.setProgress(100));
+        Button more = button(volume ? "+1%" : "+0.01×", false, () -> bar.incrementProgressBy(1));
+        for (Button b : new Button[]{less, reset, more}) {
+            b.setMinimumHeight(dp(46));
+            b.setMinHeight(dp(46));
+            b.setPadding(dp(3), 0, dp(3), 0);
+            b.setSingleLine();
+            b.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            steps.addView(b, weighted(1));
         }
-        toast(String.format(Locale.ROOT, "已保存 %.2f×", value));
+        controls.addView(steps);
+        TextView note = hint();
+        controls.addView(note);
+        Runnable refresh = () -> {
+            int n = bar.getProgress();
+            value.setText(adjustmentLabel(volume, n));
+            upper.setText(adjustmentLabel(volume, bar.getMax()));
+            less.setEnabled(n > bar.getMin());
+            more.setEnabled(n < bar.getMax());
+            less.setAlpha(less.isEnabled() ? 1f : .4f);
+            more.setAlpha(more.isEnabled() ? 1f : .4f);
+            note.setText(volume ? (bar.getMax() == 100 ? "当前设备不支持增强。音量只对这首歌生效。"
+                : "仅调整这首歌。超过 100% 可能失真，建议逐步调高。")
+                : "拖动滑杆粗调，点两侧按钮微调。保存后只对这首歌生效。");
+        };
+        refresh.run();
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean dragging;
+            private int accepted = bar.getProgress();
+            private void preview() {
+                if (service == null || service.current() != song) return;
+                int n = bar.getProgress();
+                if (volume) {
+                    if (service.canPlay() && !service.applyVolume(n) && n > 100) {
+                        bar.setMax(100);
+                        bar.setKeyProgressIncrement(1);
+                        bar.setProgress(100);
+                        refresh.run();
+                    }
+                } else if (service.previewSpeed(n)) {
+                    accepted = n;
+                } else {
+                    bar.setProgress(accepted);
+                    note.setText("设备不支持这个倍速，已恢复到上一个可用值。");
+                }
+            }
+            public void onProgressChanged(SeekBar v, int n, boolean user) {
+                refresh.run();
+                if (volume || !dragging) preview();
+            }
+            public void onStartTrackingTouch(SeekBar v) { dragging = true; }
+            public void onStopTrackingTouch(SeekBar v) {
+                dragging = false;
+                if (!volume) preview();
+            }
+        });
+        ScrollView scroller = new ScrollView(this);
+        scroller.addView(controls);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(heading).setView(scroller)
+            .setNegativeButton("取消", null).setPositiveButton(volume ? "保存音量" : "保存倍速", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            int n = bar.getProgress();
+            if (volume) {
+                getSharedPreferences("track-volume", MODE_PRIVATE).edit().putInt(song.speedKey, n).apply();
+            } else if (service != null && service.current() != null && service.current().speedKey.equals(song.speedKey)) {
+                if (!service.saveSpeed(n)) {
+                    note.setText("设备不支持这个倍速，请调近 1.00× 再保存。");
+                    return;
+                }
+            } else {
+                getSharedPreferences("track-speeds", MODE_PRIVATE).edit().putFloat(song.speedKey, n / 100f).apply();
+            }
+            toast("已保存" + heading + " " + adjustmentLabel(volume, n));
+            dialog.dismiss();
+        });
+        dialog.setOnDismissListener(d -> {
+            if (service == null || service.current() == null || !service.current().speedKey.equals(song.speedKey)) return;
+            if (volume) service.applyVolume(service.volume());
+            else service.previewSpeed(Math.round(service.speed() * 100));
+            refreshPlayer();
+        });
     }
 
     private void openPage(String url) {
