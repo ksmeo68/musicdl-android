@@ -894,8 +894,8 @@ public class MainActivity extends Activity {
                     try {
                         startService(new Intent(this, PlaybackService.class));
                         String subtitle = track.byline() + (audio.media.preview ? " · 试听片段" : "");
-                        service.playPreview(track, audio.file, subtitle);
-                        previewHint = audio.media.preview ? "酷狗只返回了试听片段，完整歌曲需要付费。" : "音频已取得，正在打开播放器…";
+                        service.playPreview(track, audio, subtitle);
+                        previewHint = audio.file == null ? "正在连接酷狗试听…" : "音频已取得，正在打开播放器…";
                     } catch (RuntimeException error) {
                         preparedAudio = null;
                         audio.release();
@@ -955,7 +955,7 @@ public class MainActivity extends Activity {
         if (saving.containsKey(key)) return;
         TransferProgress transfer = new TransferProgress();
         saving.put(key, transfer);
-        PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected)) && !preparedAudio.media.preview
+        PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected)) && preparedAudio.canSave()
             ? preparedAudio : null;
         if (cached != null) cached.retain();
         String sourceBridge = desktopToken;
@@ -1743,6 +1743,12 @@ public class MainActivity extends Activity {
         String title = item == null ? "选择一首歌播放" : item.title;
         String subtitle = item == null ? "" : item.subtitle;
         String status = item == null ? "" : service.status();
+        if (item != null && selected != null && preparedAudio != null && preparedAudio.file == null
+                && item.speedKey.equals(key(selected)) && status.startsWith("酷狗试听连接失败")
+                && !status.equals(previewHint)) {
+            previewHint = status;
+            if (page == Page.SEARCH) renderSearch();
+        }
         changeText(nowTitle, title);
         changeText(playerTitle, title);
         changeText(nowHint, status.isEmpty() ? subtitle : status);
@@ -1772,7 +1778,8 @@ public class MainActivity extends Activity {
         if (item != null && selected != null && preparedAudio != null && duration > 0 && position > 0
             && item.speedKey.equals(key(selected)) && playable != selected) {
             playable = selected;
-            previewHint = "正在试听 · 确认版本后点下载";
+            previewHint = preparedAudio.media.preview ? "正在播放酷狗试听片段"
+                : preparedAudio.file == null ? "酷狗在线试听 · 下载权限由平台单独提供" : "正在试听 · 确认版本后点下载";
             if (page == Page.SEARCH) renderSearch();
         }
     }

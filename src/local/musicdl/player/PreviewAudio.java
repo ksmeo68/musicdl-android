@@ -31,8 +31,10 @@ final class PreviewAudio {
     }
 
     synchronized void release() {
-        if (--references == 0) file.delete();
+        if (--references == 0 && file != null) file.delete();
     }
+
+    boolean canSave() { return file != null && !media.preview; }
 
     static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken) throws Exception {
         return load(track, directory, cancelled, desktopToken, true, new TransferProgress());
@@ -47,6 +49,12 @@ final class PreviewAudio {
     private static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken,
                                      boolean allowPreview, TransferProgress progress) throws Exception {
         if (track.source == MusicSources.Source.KUGOU) {
+            checkCancelled(cancelled);
+            if (allowPreview) {
+                MusicSources.Media stream = MusicSources.kugouPreview(track);
+                checkCancelled(cancelled);
+                return new PreviewAudio(null, stream);
+            }
             IOException direct;
             try {
                 return load(MusicSources.resolve(track), directory, cancelled, false, progress);
@@ -62,15 +70,7 @@ final class PreviewAudio {
                 }
             }
             checkCancelled(cancelled);
-            if (allowPreview) {
-                try {
-                    return load(MusicSources.kugouPreview(track), directory, cancelled, false, progress);
-                } catch (IOException preview) {
-                    direct.addSuppressed(preview);
-                }
-            }
-            if (!track.kugouPaid) throw direct;
-            throw new IOException("酷狗手机直连没有完整音频。连接电脑后可用上游 musicdl 再试。", direct);
+            throw direct;
         }
         if (track.source != MusicSources.Source.BILI)
             return load(MusicSources.resolve(track), directory, cancelled, false, progress);

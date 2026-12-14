@@ -175,7 +175,7 @@ final class MusicSources {
                 case KUGOU:
                     id = first(item, "FileHash", "hash");
                     if (!id.matches("[a-fA-F0-9]{32}")) continue;
-                    if (!item.has("FileHash")) id = id.toUpperCase(Locale.ROOT);
+                    id = id.toUpperCase(Locale.ROOT);
                     title = first(item, "SongName", "songname");
                     artist = first(item, "SingerName", "singername");
                     duration = parseSeconds(first(item, "Duration", "duration"));
@@ -227,12 +227,37 @@ final class MusicSources {
         Map<String, String> headers = headers("https://m.kugou.com/");
         headers.put("User-Agent", KUGOU_UA);
         JSONObject info = getJson("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=" + track.id, headers);
+        Media authorized = kugouPlayback(info, track, headers);
+        if (authorized != null) return authorized;
         String clip = object(object(info, "trans_param"), "hash_offset").optString("clip_hash", "");
-        if (!clip.matches("[a-fA-F0-9]{32}")) throw new IOException("酷狗没有提供这首歌的试听片段。");
+        if (!clip.matches("[a-fA-F0-9]{32}") || clip.equalsIgnoreCase(track.id))
+            throw new IOException("酷狗未提供这个版本的公开试听，请点右侧链接在酷狗查看。");
         headers.put("Referer", track.page());
         Media media = kugouTracker(clip, headers, 0, true);
         if (media == null) throw new IOException("酷狗试听片段暂时取不到。");
         return media;
+    }
+
+    // A successful playInfo response is for streaming only, never a download grant.
+    static Media kugouPlayback(JSONObject info, Track track, Map<String, String> headers) throws IOException {
+        if (info.optInt("errcode", 0) != 0 || info.optInt("error_code", 0) != 0)
+            throw new IOException("酷狗暂时无法提供试听，请稍后重试或打开来源。");
+        if (info.optInt("status") != 1 || info.optInt("pay_type", -1) != 0) return null;
+        if (!track.id.equalsIgnoreCase(info.optString("hash")))
+            throw new IOException("酷狗返回的版本不符，请重新搜索。");
+        List<String> urls = new ArrayList<>();
+        for (String field : Arrays.asList("url", "backup_url", "backupUrl")) addUrls(urls, info.opt(field));
+        urls.removeIf(address -> {
+            try {
+                URL url = new URL(address);
+                String host = url.getHost().toLowerCase(Locale.ROOT);
+                return url.getUserInfo() != null || !(host.equals("kugou.com") || host.endsWith(".kugou.com"));
+            } catch (IOException e) { return true; }
+        });
+        if (urls.isEmpty()) return null;
+        int seconds = parseSeconds(info.optString("timeLength"));
+        boolean clip = seconds > 0 && track.seconds > 0 && seconds + 4 < track.seconds * .85;
+        return new Media(Collections.unmodifiableList(urls), headers, "audio/mpeg", ".mp3", seconds, clip);
     }
 
     private static Media kugouTracker(String hash, Map<String, String> headers, int fallbackSeconds, boolean preview)
@@ -276,9 +301,9 @@ final class MusicSources {
             case KUGOU:
                 headers.put("User-Agent", KUGOU_UA);
                 Media full = kugouTracker(track.id, headers, seconds, false);
-                if (full == null && track.kugouPaid)
-                    throw new IOException("酷狗将这个版本标为付费，手机直连没有完整音频。");
-                if (full == null) break;
+                if (full == null) throw new IOException(track.kugouPaid
+                    ? "酷狗未授权下载这个付费版本，请在酷狗查看权限。"
+                    : "酷狗未提供完整下载，可点播放试试在线试听。");
                 return full;
             default:
                 String answer = read("https://antiserver.kuwo.cn/anti.s?type=convert_url&rid="

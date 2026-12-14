@@ -32,6 +32,7 @@ final class SongDownloads {
     }
 
     static synchronized PlaybackService.Item save(Context context, MusicSources.Track track, PreviewAudio audio) throws IOException {
+        if (!audio.canSave()) throw new IOException("在线试听不能保存，请使用平台提供的完整下载。");
         PlaybackService.Item alreadySaved = existing(context, track);
         if (alreadySaved != null) return alreadySaved;
         ContentResolver resolver = context.getContentResolver();

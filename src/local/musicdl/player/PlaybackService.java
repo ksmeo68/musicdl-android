@@ -27,7 +27,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
-import java.io.File;
 import java.io.FileInputStream;
 
 public class PlaybackService extends Service {
@@ -294,16 +293,20 @@ public class PlaybackService extends Service {
 
     void pauseForPreview() { pause(); }
 
-    void playPreview(MusicSources.Track track, File file, String subtitle) {
+    void playPreview(MusicSources.Track track, PreviewAudio audio, String subtitle) {
         checkpoint();
         queue = Collections.emptyList();
         order.reset(0, -1);
-        startItem(new Item("", track.title, subtitle, track.key()), file);
+        startItem(new Item("", track.title, subtitle, track.key()), audio);
     }
 
-    private void startItem(Item item, File preview) { openItem(item, preview, 0, true); }
+    private void startItem(Item item, PreviewAudio preview) { openItem(item, preview, 0, true); }
 
-    private void openItem(Item item, File preview, int offset, boolean autoPlay) {
+    private void openItem(Item item, PreviewAudio preview, int offset, boolean autoPlay) {
+        openItem(item, preview, offset, autoPlay, 0);
+    }
+
+    private void openItem(Item item, PreviewAudio preview, int offset, boolean autoPlay, int route) {
         if (sleepAtEnd && item != current) sleep(0);
         pausedByTimer = false;
         main.removeCallbacks(widgetTick);
@@ -317,13 +320,25 @@ public class PlaybackService extends Service {
         startForeground(NOTIFICATION, notification());
         MediaPlayer opening = new MediaPlayer();
         player = opening;
+        boolean online = preview != null && preview.file == null;
+        Runnable unavailable = () -> {
+            if (player != opening) return;
+            if (online && !ready && route + 1 < Math.min(3, preview.media.urls.size())) {
+                openItem(item, preview, offset, resumeAfterRestore, route + 1);
+                return;
+            }
+            playbackError(online ? "酷狗试听连接失败，请重新试听或点右侧链接打开酷狗。"
+                : "手机播放器无法打开这条音轨，请换一条结果。");
+        };
         try {
             opening.setWakeMode(this, android.os.PowerManager.PARTIAL_WAKE_LOCK);
             opening.setAudioAttributes(AUDIO);
             if (preview == null) {
                 opening.setDataSource(this, Uri.parse(item.uri));
+            } else if (online) {
+                opening.setDataSource(this, Uri.parse(preview.media.urls.get(route)), preview.media.headers);
             } else {
-                try (FileInputStream input = new FileInputStream(preview)) {
+                try (FileInputStream input = new FileInputStream(preview.file)) {
                     opening.setDataSource(input.getFD());
                 }
             }
@@ -347,7 +362,7 @@ public class PlaybackService extends Service {
                 updateSession();
             });
             opening.setOnErrorListener((failed, what, extra) -> {
-                if (failed == player) playbackError("手机播放器无法打开这条音轨，请换一条结果。");
+                if (failed == player) unavailable.run();
                 return true;
             });
             opening.setOnCompletionListener(completed -> {
@@ -369,11 +384,15 @@ public class PlaybackService extends Service {
             });
             opening.prepareAsync();
             main.postDelayed(() -> {
-                if (opening == player && !ready) playbackError("手机播放器打开音频超时。");
+                if (opening == player && !ready) {
+                    if (online) unavailable.run();
+                    else playbackError("手机播放器打开音频超时。");
+                }
             }, 12000);
             updateSession();
         } catch (Exception exception) {
-            playbackError("音频已取得，但手机播放器无法打开。");
+            if (online) unavailable.run();
+            else playbackError("音频已取得，但手机播放器无法打开。");
         }
     }
 
