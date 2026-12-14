@@ -5,4 +5,5 @@
     <instrumentation android:name=".PlayerCheck" android:targetPackage="local.musicdl.player"/>
     <instrumentation android:name=".VoiceCheck" android:targetPackage="local.musicdl.player"/>
     <instrumentation android:name=".KugouCheck" android:targetPackage="local.musicdl.player"/>
+    <instrumentation android:name=".DownloadCheck" android:targetPackage="local.musicdl.player"/>
 </manifest>

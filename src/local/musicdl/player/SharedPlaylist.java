@@ -31,11 +31,23 @@ final class SharedPlaylist {
         final String title, artist, key, label;
         final int seconds;
         Song(String title, String artist, String key, String label, int seconds) {
-            this.title = clean(title, 350);
-            this.artist = clean(artist, 180);
             this.key = validKey(key) ? key : "";
+            this.title = this.key.isEmpty() ? trackTitle(clean(title, 350)) : clean(title, 350);
+            this.artist = "<unknown>".equalsIgnoreCase(artist) ? "" : clean(artist, 180);
             this.label = clean(label, 80);
             this.seconds = seconds > 0 && seconds <= 86400 ? seconds : 0;
+        }
+
+        // Apply to incoming v1 files too. Keep numeric titles and version markers.
+        static String trackTitle(String text) {
+            String name = text.replaceFirst("(?i)\\.(mp3|m4a|flac|aac|wav|ogg|opus|wma|mp4)$", "").trim();
+            String stripped = name.replaceFirst("^\\d{1,3}(?:\\s*[-._、]\\s+|、\\s*|\\s+[-_]\\s*)(?=\\S)", "");
+            return stripped.isEmpty() ? text : stripped;
+        }
+
+        String query() {
+            if (artist.isEmpty() || normalize(title).contains(normalize(artist))) return title;
+            return title + " " + artist;
         }
 
         String description() {
@@ -56,15 +68,17 @@ final class SharedPlaylist {
             if (!key.isEmpty() && key.equals(t.key())) return true;
             if (seconds > 0 && t.seconds > 0 && Math.abs(seconds - t.seconds) > 4) return false;
             String a = normalize(artist), b = normalize(t.artist);
-            String wanted = normalize(title), found = normalize(t.title);
+            String wanted = normalize(title), found = normalize(key.isEmpty() ? trackTitle(t.title) : t.title);
             if (wanted.isEmpty() || found.isEmpty()) return false;
             if (!a.isEmpty() && !a.equals(b)) return false;
-            return wanted.equals(found) || (!b.isEmpty() && (wanted.equals(b + found) || wanted.equals(found + b)));
+            return wanted.equals(found) || (!b.isEmpty() && (wanted.equals(b + found) || wanted.equals(found + b)
+                || found.equals(b + wanted) || found.equals(wanted + b)));
         }
 
         private static String normalize(String text) {
             return java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFKC)
-                .toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\p{Z}\\s]+", "");
+                .toLowerCase(Locale.ROOT).replaceAll("[\\p{P}\\p{Z}\\s]+", "")
+                .replaceFirst("(dj|remix|现场|live)版$", "$1");
         }
 
         JSONObject json() throws JSONException {
@@ -122,8 +136,6 @@ final class SharedPlaylist {
                 if (label.isEmpty() && !key.startsWith("PHONE:") && !key.startsWith("DESKTOP:"))
                     label = MusicSources.Source.valueOf(key.split(":")[0]).label;
             }
-            if (key.isEmpty() && title.equals(item.title))
-                title = title.replaceFirst("^\\d{1,3}[.、_-]\\s+", "");
             list.songs.add(new Song(title, artist, key, label, seconds));
         }
         return list;

@@ -1,9 +1,6 @@
 package local.musicdl.player;
 
 import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -27,6 +24,14 @@ public final class PlaylistDownloadService extends Service {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private Job active;
+    private DownloadSupport support;
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (active == null) return;
+            support.update(notification());
+            main.postDelayed(this, 1000);
+        }
+    };
 
     static final class Job {
         final String id;
@@ -62,6 +67,25 @@ public final class PlaylistDownloadService extends Service {
             return rows.toArray(new String[0]);
         }
 
+        // All playlist edits run on the main thread, including manual replacements.
+        boolean record(Context context, int i, PlaybackService.Item song, boolean wasReused) {
+            if (i < 0 || i >= uris.length || uris[i] != null) return false;
+            PlaylistLibrary library = PlaylistLibrary.get(context);
+            PlaylistLibrary.Playlist destination = library.find(id);
+            if (destination == null) return false;
+            String before = null;
+            for (int j = i + 1; j < uris.length; j++)
+                if (uris[j] != null && destination.hasSong(uris[j])) { before = uris[j]; break; }
+            library.insertShared(destination, song, before);
+            uris[i] = song.uri;
+            errors[i] = null;
+            completed++;
+            if (wasReused) reused++;
+            problem = "";
+            checkpoint(context, false);
+            return true;
+        }
+
         void checkpoint(Context context, boolean first) {
             SharedPreferences.Editor editor = context.getSharedPreferences(CHANNEL, 0).edit();
             try {
@@ -69,7 +93,10 @@ public final class PlaylistDownloadService extends Service {
                     .putString("destination", id);
                 JSONArray values = new JSONArray();
                 for (String uri : uris) values.put(uri == null ? "" : uri);
-                editor.putString("uris", values.toString()).putInt("reused", reused).apply();
+                JSONArray reasons = new JSONArray();
+                for (String error : errors) reasons.put(error == null ? "" : error);
+                editor.putString("uris", values.toString()).putInt("reused", reused)
+                    .putString("errors", reasons.toString()).apply();
             } catch (Exception ignored) {}
         }
     }
@@ -85,7 +112,10 @@ public final class PlaylistDownloadService extends Service {
                     p.getString("list", "").getBytes(StandardCharsets.UTF_8)));
                 Job job = new Job(id, list);
                 JSONArray values = new JSONArray(p.getString("uris", "[]"));
+                JSONArray reasons = new JSONArray(p.getString("errors", "[]"));
                 for (int i = 0; i < job.uris.length; i++) {
+                    String reason = reasons.optString(i, "");
+                    if (!reason.isEmpty()) job.errors[i] = reason;
                     String value = values.optString(i, "");
                     if (!value.isEmpty()) { job.uris[i] = value; job.completed++; }
                 }
@@ -98,7 +128,7 @@ public final class PlaylistDownloadService extends Service {
 
     static boolean start(Context context, Job job) {
         Job previous = get(context);
-        if (previous != null && previous.running) return false;
+        if (previous != null && (previous.running || SongDownloadService.repairing(previous, -1))) return false;
         current = job;
         job.cancel = false;
         job.transfer.stage("正在准备…");
@@ -117,13 +147,22 @@ public final class PlaylistDownloadService extends Service {
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
+    @Override public void onCreate() {
+        super.onCreate();
+        support = new DownloadSupport(this, NOTIFICATION);
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && DownloadSupport.STOP.equals(intent.getAction())) {
+            if (active != null) active.cancel = true;
+            else stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if (active != null) return START_NOT_STICKY;
         active = get(this);
         if (active == null || !active.running) { stopSelf(); return START_NOT_STICKY; }
-        getSystemService(NotificationManager.class).createNotificationChannel(
-            new NotificationChannel(CHANNEL, "歌单下载", NotificationManager.IMPORTANCE_LOW));
         startForeground(NOTIFICATION, notification());
+        main.postDelayed(tick, 1000);
         Job job = active;
         worker.execute(() -> {
             try {
@@ -137,13 +176,8 @@ public final class PlaylistDownloadService extends Service {
     }
 
     private Notification notification() {
-        Intent open = new Intent(this, MainActivity.class).setAction("local.musicdl.player.DOWNLOADS")
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent action = PendingIntent.getActivity(this, NOTIFICATION, open,
-            PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(active.list.name).setContentText(active.summary()).setContentIntent(action)
-            .setOnlyAlertOnce(true).setOngoing(true).setProgress(active.uris.length, active.completed, false).build();
+        return support.progress(active.list.name, active.summary() + "\n" + active.transfer.read().label,
+            active.uris.length, active.completed);
     }
 
     private void next(Job job, SharedSongResolver resolver, int from) {
@@ -156,41 +190,49 @@ public final class PlaylistDownloadService extends Service {
         int i = from;
         job.index = i;
         job.transfer.stage("正在查找歌曲…");
-        getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
+        support.awake();
         worker.execute(() -> {
             try {
-                PlaybackService.Item saved = resolver.resolve(job.list.songs.get(i));
+                PlaybackService.Item saved = resolveWithRetry(job, resolver, i);
                 main.post(() -> {
                     if (active != job) return;
-                    PlaylistLibrary library = PlaylistLibrary.get(this);
-                    PlaylistLibrary.Playlist destination = library.find(job.id);
-                    if (destination == null) { finishJob(); return; }
-                    String before = null;
-                    for (int j = i + 1; j < job.uris.length; j++)
-                        if (job.uris[j] != null && destination.hasSong(job.uris[j])) { before = job.uris[j]; break; }
-                    library.insertShared(destination, saved, before);
-                    job.uris[i] = saved.uri;
-                    job.completed++;
-                    if (resolver.reused) job.reused++;
-                    job.checkpoint(this, false);
+                    job.record(this, i, saved, resolver.reused);
                     next(job, resolver, i + 1);
                 });
             } catch (Exception error) {
-                String message = error.getMessage();
-                String reason = message != null && message.matches(".*[\\u4e00-\\u9fff].*") && !message.contains("://")
-                    ? SharedPlaylist.clean(message, 90) : "来源不可用或没有完整音频";
+                String reason = DownloadSupport.reason(error);
                 main.post(() -> {
-                    if (!job.cancel) job.errors[i] = reason;
+                    if (active != job) return;
+                    if (!job.cancel) {
+                        job.errors[i] = reason;
+                        job.checkpoint(this, false);
+                    }
                     next(job, resolver, i + 1);
                 });
             }
         });
     }
 
+    private PlaybackService.Item resolveWithRetry(Job job, SharedSongResolver resolver, int index) throws Exception {
+        SharedPlaylist.Song song = job.list.songs.get(index);
+        try {
+            return resolver.resolve(song);
+        } catch (Exception failure) {
+            if (job.cancel || !DownloadSupport.transientFailure(failure)) throw failure;
+            job.transfer.stage("连接中断，正在重试…");
+            Thread.sleep(1200);
+            if (job.cancel) throw failure;
+            return resolver.resolve(song);
+        }
+    }
+
     private void finishJob() {
-        if (active != null) active.running = false;
-        active = null;
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        main.removeCallbacks(tick);
+        if (active != null) {
+            active.running = false;
+            support.done(active.list.name, active.summary());
+            active = null;
+        }
         stopSelf();
     }
 
@@ -201,6 +243,8 @@ public final class PlaylistDownloadService extends Service {
 
     @Override public void onDestroy() {
         if (active != null) { active.cancel = true; active.running = false; active = null; }
+        main.removeCallbacksAndMessages(null);
+        support.release();
         worker.shutdownNow();
         super.onDestroy();
     }

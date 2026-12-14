@@ -97,7 +97,9 @@ public class MainActivity extends Activity {
     private final EnumSet<MusicSources.Source> enabled = EnumSet.of(MusicSources.Source.BILI, MusicSources.Source.KUGOU, MusicSources.Source.KUWO);
     private final List<MusicSources.Track> tracks = new ArrayList<>();
     private final List<String> failures = new ArrayList<>();
-    private final Map<String, TransferProgress> saving = new HashMap<>();
+    private int songRevision = SongDownloadService.revision;
+    private PlaylistDownloadService.Job repairJob;
+    private int repairIndex;
     private final Set<String> selectedLocal = new LinkedHashSet<>();
     private final Set<String> deletedLocal = new HashSet<>();
     private List<Uri> pendingDeletion = Collections.emptyList();
@@ -250,7 +252,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 if (dead) return;
                 refreshPlayer();
-                if (visible) updateSharedStatus();
+                if (visible) { refreshDownloads(); updateSharedStatus(); }
                 main.postDelayed(this, 300);
             }
         });
@@ -535,6 +537,7 @@ public class MainActivity extends Activity {
 
     private void show(Page destination) {
         if (destination != page) selectedLocal.clear();
+        if (destination != Page.SEARCH) repairJob = null;
         page = destination;
         styleTab(searchTab, Shape.SEARCH, page == Page.SEARCH);
         styleTab(localTab, Shape.FOLDER, page == Page.LIBRARY);
@@ -834,6 +837,8 @@ public class MainActivity extends Activity {
     private void renderSearch() {
         boolean showDetails = failures.size() > 1;
         String status = searchHint;
+        if (repairJob != null) status = "正在补选「" + repairJob.list.songs.get(repairIndex).title
+            + "」· 选好后点下载\n" + status;
         if (showDetails) status += "\n" + failures.size() + " 个来源未返回结果 · 点此查看";
         else if (!failures.isEmpty()) status += "\n" + failures.get(0);
         note.setText(status);
@@ -854,7 +859,7 @@ public class MainActivity extends Activity {
             title.setFocusable(true);
             title.setOnClickListener(view -> preview(item));
             entry.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-            TransferProgress transfer = saving.get(key(item));
+            TransferProgress transfer = SongDownloadService.progress(key(item));
             boolean pending = transfer != null;
             if (pending) title.addView(new DownloadView(transfer, true));
             ImageButton save = iconButton(Shape.DOWNLOAD, pending ? "下载中…" : "下载", 19, INK, () -> download(item));
@@ -914,6 +919,21 @@ public class MainActivity extends Activity {
     }
 
     private void download(MusicSources.Track track) {
+        PlaylistDownloadService.Job job = repairJob;
+        int index = repairIndex;
+        if (job != null && job == PlaylistDownloadService.get(this) && !job.running
+                && job.uris[index] == null && playlists.find(job.id) != null) {
+            new AlertDialog.Builder(this).setTitle("补回歌单原位置？")
+                .setMessage("「" + playlists.find(job.id).name() + "」第 " + (index + 1) + " 首\n"
+                    + job.list.songs.get(index).description() + "\n\n已选版本\n" + track.title + "\n" + track.byline())
+                .setPositiveButton("下载并补回", (d, i) -> enqueueSong(track, Collections.singleton(job.id), job, index))
+                .setNeutralButton("普通下载", (d, i) -> {
+                    repairJob = null;
+                    renderSearch();
+                    chooseDownloadPlaylists(track, new LinkedHashSet<>());
+                }).setNegativeButton("取消", null).show();
+            return;
+        }
         chooseDownloadPlaylists(track, new LinkedHashSet<>());
     }
 
@@ -951,42 +971,39 @@ public class MainActivity extends Activity {
     }
 
     private void download(MusicSources.Track track, Set<String> destinations) {
-        String key = key(track);
-        if (saving.containsKey(key)) return;
-        TransferProgress transfer = new TransferProgress();
-        saving.put(key, transfer);
-        PreviewAudio cached = preparedAudio != null && selected != null && key.equals(key(selected)) && preparedAudio.canSave()
-            ? preparedAudio : null;
-        if (cached != null) cached.retain();
-        String sourceBridge = desktopToken;
+        enqueueSong(track, destinations, null, -1);
+    }
+
+    private void enqueueSong(MusicSources.Track track, Set<String> destinations,
+                             PlaylistDownloadService.Job repair, int index) {
+        PreviewAudio cached = preparedAudio != null && selected != null && key(track).equals(key(selected))
+            && preparedAudio.canSave() ? preparedAudio : null;
+        if (!SongDownloadService.enqueue(this, track, destinations, desktopToken, cached, repair, index)) {
+            toast("歌曲已在队列中或任务已更改，请查看下载进度。");
+            return;
+        }
+        repairJob = null;
+        requestDownloadNotifications();
+        toast("已加入后台下载");
         if (page == Page.SEARCH) renderSearch();
-        workers.execute(() -> {
-            PreviewAudio audio = cached;
-            try {
-                PlaybackService.Item saved = SongDownloads.existing(this, track);
-                if (saved == null) {
-                    if (audio == null) audio = PreviewAudio.loadFull(track, getCacheDir(), () -> false, sourceBridge, transfer);
-                    transfer.stage("正在保存…");
-                    saved = SongDownloads.save(this, track, audio);
-                }
-                PlaybackService.Item song = saved;
-                main.post(() -> {
-                    saving.remove(key);
-                    int addedTo = playlists.addDownloadedSong(destinations, song);
-                    if (dead) return;
-                    toast(addedTo == 0 ? "歌曲已下载，所选歌单已删除。" : "已保存「" + track.title + "」到 " + addedTo + " 个歌单");
-                    if (page == Page.SEARCH) renderSearch();
-                    if (page == Page.PLAYLISTS) renderPlaylistPage();
-                    if (hasLibraryView() && permitted()) loadLibrary();
-                });
-            } catch (Exception error) {
-                onMain(() -> {
-                    saving.remove(key);
-                    toast("下载失败 · " + message(error));
-                    if (page == Page.SEARCH) renderSearch();
-                });
-            } finally { if (audio != null) audio.release(); }
-        });
+    }
+
+    private void requestDownloadNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED) return;
+        android.content.SharedPreferences prefs = getSharedPreferences("download-options", MODE_PRIVATE);
+        if (prefs.getBoolean("requested", false)) return;
+        prefs.edit().putBoolean("requested", true).apply();
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 23);
+    }
+
+    private void refreshDownloads() {
+        if (songRevision == SongDownloadService.revision) return;
+        songRevision = SongDownloadService.revision;
+        toast(SongDownloadService.lastMessage);
+        if (page == Page.SEARCH) renderSearch();
+        if (page == Page.PLAYLISTS) renderPlaylistPage();
+        if (hasLibraryView() && permitted()) loadLibrary();
     }
 
     private boolean hasLibraryView() {
@@ -1160,7 +1177,11 @@ public class MainActivity extends Activity {
 
     private void handlePlaylistIntent(Intent intent) {
         String action = intent.getAction();
-        if ("local.musicdl.player.DOWNLOADS".equals(action)) {
+        if (DownloadSupport.SINGLES.equals(action)) {
+            setPlayerExpanded(false);
+            openPlaylist(null);
+            if (!SongDownloadService.lastMessage.isEmpty()) toast(SongDownloadService.lastMessage);
+        } else if (DownloadSupport.PLAYLIST.equals(action)) {
             PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
             setPlayerExpanded(false);
             openPlaylist(job == null ? null : playlists.find(job.id));
@@ -1211,7 +1232,7 @@ public class MainActivity extends Activity {
 
     private void beginSharedDownload(SharedPlaylist list) {
         PlaylistDownloadService.Job previous = PlaylistDownloadService.get(this);
-        if (previous != null && previous.running) {
+        if (previous != null && (previous.running || SongDownloadService.repairing(previous, -1))) {
             toast("已有歌单正在下载，请完成后再导入。");
             return;
         }
@@ -1232,6 +1253,7 @@ public class MainActivity extends Activity {
         PlaylistLibrary.Playlist destination = playlists.create(name, Collections.emptyList());
         PlaylistDownloadService.Job job = new PlaylistDownloadService.Job(destination.id, list);
         if (!PlaylistDownloadService.start(this, job)) toast("无法开始下载，请点进度栏重试。");
+        else requestDownloadNotifications();
         setPlayerExpanded(false);
         openPlaylist(destination);
     }
@@ -1246,19 +1268,32 @@ public class MainActivity extends Activity {
                 new AlertDialog.Builder(this).setTitle("停止下载？").setMessage("已加入歌单的歌曲会保留，可稍后继续。")
                     .setPositiveButton("停止下载", (d, i) -> job.cancel = true).setNegativeButton("继续下载", null).show();
             } else if (job.completed < job.uris.length) {
-                new AlertDialog.Builder(this).setTitle("未下载的歌曲").setItems(job.pending(), (d, which) -> {
+                if (SongDownloadService.repairing(job, -1)) { toast("正在补回歌曲，请稍候。"); return; }
+                new AlertDialog.Builder(this).setTitle("未完成 · 点歌曲手动选版本").setItems(job.pending(), (d, which) -> {
                     int index = 0;
                     while (index < job.uris.length) {
                         if (job.uris[index] == null && which-- == 0) break;
                         index++;
                     }
                     if (index == job.uris.length) return;
-                    query = job.list.songs.get(index).title;
+                    repairJob = job;
+                    repairIndex = index;
+                    query = job.list.songs.get(index).query();
                     show(Page.SEARCH);
                     search(query);
                 }).setPositiveButton("重试未完成项", (d, i) -> {
                     if (!PlaylistDownloadService.start(this, job)) toast("暂时无法重试。");
+                    else requestDownloadNotifications();
                     renderPlaylistPage();
+                }).setNeutralButton("复制详情", (d, i) -> {
+                    StringBuilder report = new StringBuilder("musicdl · ").append(job.summary());
+                    for (String row : job.pending()) {
+                        if (report.length() + row.length() > 32000) { report.append("\n…其余条目已省略"); break; }
+                        report.append('\n').append(row);
+                    }
+                    getSystemService(android.content.ClipboardManager.class).setPrimaryClip(
+                        android.content.ClipData.newPlainText("未完成歌曲", report.toString()));
+                    if (Build.VERSION.SDK_INT < 33) toast("已复制未完成的歌名和原因");
                 }).setNegativeButton("关闭", null).show();
             } else toast("整张歌单已处理完成。");
         });
@@ -1974,6 +2009,7 @@ public class MainActivity extends Activity {
         boolean hasItem = service != null && service.current() != null;
         String timer = service == null ? "" : service.sleepLabel();
         addSetting(menu, sheet, "定时关闭", timer.isEmpty() ? "未开启" : timer, service != null, this::timerDialog);
+        addSetting(menu, sheet, "单曲音量", hasItem ? service.volume() + "%" : "未播放", hasItem && service.canPlay(), this::volumeDialog);
         addSetting(menu, sheet, "单曲倍速", hasItem ? String.format(Locale.ROOT, "%.2f×", service.speed()) : "未播放", hasItem, this::speedDialog);
         boolean local = hasItem && !service.current().uri.isEmpty();
         addSetting(menu, sheet, "加入歌单", "选择歌单", local, () -> {
@@ -2365,6 +2401,58 @@ public class MainActivity extends Activity {
         }
         if (showingDraft) changeText(playerSubtitle, "AI 听写草稿 · 分段时间仅供参考");
         lyricPane.progress(Math.max(0, position + lyricShift));
+    }
+
+    private void volumeDialog() {
+        if (service == null || service.current() == null || !service.canPlay()) return;
+        PlaybackService.Item song = service.current();
+        LinearLayout controls = column();
+        controls.setPadding(dp(22), dp(6), dp(22), dp(6));
+        TextView title = text(song.title, 14, MUTED, false);
+        limitText(title, 2);
+        controls.addView(title);
+        TextView value = text("", 26, ACCENT, true);
+        value.setGravity(Gravity.CENTER);
+        controls.addView(value);
+        SeekBar bar = new SeekBar(this);
+        bar.setContentDescription("单曲音量");
+        bar.setMax(service.canBoost() ? 150 : 100);
+        bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        bar.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        bar.setProgress(service.volume());
+        value.setText(bar.getProgress() + "%");
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar v, int n, boolean user) {
+                value.setText(n + "%");
+                if (service != null && service.current() == song && service.canPlay() &&
+                        !service.applyVolume(n) && n > 100) {
+                    v.setMax(100);
+                    v.setProgress(100);
+                    toast("当前设备不支持音量增强");
+                }
+            }
+            public void onStartTrackingTouch(SeekBar v) {}
+            public void onStopTrackingTouch(SeekBar v) {}
+        });
+        controls.addView(bar);
+        LinearLayout steps = row();
+        steps.addView(button("−5%", false, () -> bar.incrementProgressBy(-5)), weighted(1));
+        steps.addView(button("原音量", false, () -> bar.setProgress(100)), weighted(1));
+        steps.addView(button("+5%", false, () -> bar.incrementProgressBy(5)), weighted(1));
+        controls.addView(steps);
+        TextView note = hint();
+        note.setText("拖动可试听，只对这首歌生效。100% 为原音量，手机系统音量保持不变。"
+            + (bar.getMax() > 100 ? "增强音量可能影响音质。" : ""));
+        controls.addView(note);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("单曲音量").setView(controls)
+            .setNegativeButton("取消", null).setPositiveButton("保存音量", (d, i) -> {
+                getSharedPreferences("track-volume", MODE_PRIVATE).edit().putInt(song.speedKey, bar.getProgress()).apply();
+                toast("已保存单曲音量 " + bar.getProgress() + "%");
+            }).show();
+        dialog.setOnDismissListener(d -> {
+            if (service != null && service.current() != null && service.current().speedKey.equals(song.speedKey))
+                service.applyVolume(service.volume());
+        });
     }
 
     private void speedDialog() {

@@ -58,16 +58,17 @@ final class SharedSongResolver {
     PlaybackService.Item resolve(SharedPlaylist.Song song) throws Exception {
         reused = false;
         MusicSources.Track direct = song.direct();
-        if (direct != null) return download(direct);
         if (!song.key.isEmpty()) {
             PlaybackService.Item saved = SongDownloads.existingKey(context, song.key, song.title,
                 song.label + (song.artist.isEmpty() ? "" : " · " + song.artist));
             if (saved != null) { reused = true; return saved; }
-        } else {
+        }
+        if (song.key.isEmpty() || (song.seconds > 0 && !song.artist.isEmpty())) {
             PlaybackService.Item localSong = localMatch(song);
             if (localSong != null) return localSong;
         }
-        String query = song.title + (song.artist.isEmpty() || song.title.contains(song.artist) ? "" : " " + song.artist);
+        if (direct != null) return download(direct);
+        String query = song.query();
         List<DesktopSources.Option> preferred = new ArrayList<>();
         for (DesktopSources.Option option : options) if (option.label.equals(song.label)) preferred.add(option);
         Exception last = null;
@@ -108,7 +109,7 @@ final class SharedSongResolver {
             }
         }
         if (last != null) throw last;
-        throw new IOException("没有找到匹配的版本");
+        throw new IOException("未找到歌名、版本和时长相符的歌曲，点此选版本");
     }
 
     private PlaybackService.Item select(SharedPlaylist.Song song, List<MusicSources.Track> found) throws Exception {

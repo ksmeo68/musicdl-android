@@ -60,6 +60,7 @@ public class PlaybackService extends Service {
     private AudioManager audioManager;
     private AudioFocusRequest focus;
     private MediaPlayer player;
+    private android.media.audiofx.LoudnessEnhancer boost;
     private List<Item> queue = Collections.emptyList();
     private final PlaybackOrder order = new PlaybackOrder();
     private Item current;
@@ -346,6 +347,7 @@ public class PlaybackService extends Service {
                 if (prepared != player) return;
                 ready = true;
                 prepared.setLooping(loopTrack());
+                applyVolume(volume());
                 if (initialPosition > 0 && initialPosition < duration()) {
                     prepared.seekTo(initialPosition, MediaPlayer.SEEK_CLOSEST);
                 } else {
@@ -453,6 +455,34 @@ public class PlaybackService extends Service {
         if (ready && player != null) player.setLooping(loopTrack());
     }
 
+    int volume() {
+        return current == null ? 100 : getSharedPreferences("track-volume", MODE_PRIVATE)
+            .getInt(current.speedKey, 100);
+    }
+
+    boolean canBoost() {
+        if (!canPlay()) return false;
+        try {
+            if (boost == null) boost = new android.media.audiofx.LoudnessEnhancer(player.getAudioSessionId());
+            return boost.hasControl();
+        } catch (RuntimeException unsupported) { return false; }
+    }
+
+    boolean applyVolume(int value) {
+        if (!canPlay() || value < 0 || value > 150) return false;
+        float level = Math.min(value, 100) / 100f;
+        try {
+            player.setVolume(level, level);
+            if (value > 100) {
+                if (!canBoost()) return false;
+                boost.setTargetGain((int)Math.round(2000 * Math.log10(value / 100.0)));
+                return boost.setEnabled(true) == android.media.audiofx.AudioEffect.SUCCESS;
+            }
+            if (boost != null) boost.setEnabled(false);
+            return true;
+        } catch (RuntimeException unavailable) { return false; }
+    }
+
     float speed() {
         return current == null ? 1f : getSharedPreferences("track-speeds", MODE_PRIVATE).getFloat(current.speedKey, 1f);
     }
@@ -547,6 +577,7 @@ public class PlaybackService extends Service {
 
     private void releasePlayer() {
         ready = false;
+        if (boost != null) { boost.release(); boost = null; }
         if (player != null) { player.release(); player = null; }
     }
 

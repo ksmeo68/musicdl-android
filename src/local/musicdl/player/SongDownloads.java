@@ -64,6 +64,8 @@ final class SongDownloads {
         PlaybackService.Item item = libraryItem(track, uri);
         context.getSharedPreferences("downloads", Context.MODE_PRIVATE).edit().putString(track.key(), uri.toString()).apply();
         context.getSharedPreferences("download-labels", Context.MODE_PRIVATE).edit().putString(track.key(), track.label).apply();
+        SharedPreferences volumes = context.getSharedPreferences("track-volume", Context.MODE_PRIVATE);
+        if (volumes.contains(track.key())) volumes.edit().putInt(item.speedKey, volumes.getInt(track.key(), 100)).apply();
         SharedPreferences speeds = context.getSharedPreferences("track-speeds", Context.MODE_PRIVATE);
         if (speeds.contains(track.key())) speeds.edit().putFloat(item.speedKey, speeds.getFloat(track.key(), 1f)).apply();
         return item;
