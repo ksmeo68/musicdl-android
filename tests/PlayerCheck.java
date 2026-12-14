@@ -13,7 +13,7 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Run on a test emulator with a 90-second WidgetTest1.wav in MediaStore. */
+/** Run on a test emulator with 90-second WidgetTest1.wav and WidgetTest2.wav fixtures. */
 public final class PlayerCheck extends Instrumentation {
     private boolean online;
     private Class<?> type(String name) throws Exception {
@@ -41,6 +41,32 @@ public final class PlayerCheck extends Instrumentation {
         AtomicReference<Throwable> error = new AtomicReference<>();
         runOnMainSync(() -> { try { test.run(); } catch (Throwable e) { error.set(e); } });
         if (error.get() != null) throw new AssertionError(error.get());
+    }
+    private void expire(Object service) {
+        try {
+            Field deadline = service.getClass().getDeclaredField("sleepDeadline");
+            deadline.setAccessible(true);
+            deadline.setLong(service, SystemClock.elapsedRealtime() - 1);
+            ((Runnable)field(service,"sleepTick")).run();
+        } catch (Exception error) { throw new RuntimeException(error); }
+    }
+    private View find(View v, String label) {
+        if (v instanceof TextView && label.contentEquals(((TextView)v).getText())) return v;
+        if (v instanceof android.view.ViewGroup) {
+            android.view.ViewGroup group = (android.view.ViewGroup)v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = find(group.getChildAt(i), label);
+                if (child != null) return child;
+            }
+        }
+        return null;
+    }
+    private View timerControl(String label) {
+        for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+            View child = find(root, label);
+            if (child != null && child.isShown()) return child;
+        }
+        throw new AssertionError("missing " + label);
     }
     private static void check(boolean value, String reason) {
         if (!value) throw new AssertionError(reason);
@@ -80,6 +106,14 @@ public final class PlayerCheck extends Instrumentation {
             Constructor<?> ctor = type("PlaybackService$Item").getDeclaredConstructor(String.class, String.class, String.class);
             ctor.setAccessible(true);
             Object song = ctor.newInstance(ContentUris.withAppendedId(media,id).toString(), "定时与歌词测试", "测试音轨");
+            long secondId;
+            try (android.database.Cursor c = context.getContentResolver().query(media, new String[]{"_id"},
+                    "_display_name=?",new String[]{"WidgetTest2.wav"},null)) {
+                check(c != null && c.moveToFirst(), "missing second test track");
+                secondId = c.getLong(0);
+            }
+            Object second = ctor.newInstance(ContentUris.withAppendedId(media,secondId).toString(), "倒计时中切换", "测试音轨");
+            context.getSharedPreferences("playback",0).edit().remove("finish-track-on-timeout").apply();
             File test = new File(context.getCacheDir(), "check185.lrc");
             try (FileOutputStream out = new FileOutputStream(test)) { out.write(example.getBytes("UTF-8")); }
             call(lyrics,"importFile",context,song,Uri.fromFile(test));
@@ -90,6 +124,7 @@ public final class PlayerCheck extends Instrumentation {
             check(service != null, "bind");
             Object original = call(service,"mode");
             Object repeat = type("PlaybackOrder$Mode").getEnumConstants()[2];
+            Object sequential = type("PlaybackOrder$Mode").getEnumConstants()[0];
             main(() -> {
                 call(a, "playLocal", Collections.singletonList(song), 0);
                 call(a, "setPlayerExpanded", true);
@@ -114,7 +149,32 @@ public final class PlayerCheck extends Instrumentation {
                 int pos = (Integer)call(service, "position");
                 check(pos >= 12000 && pos < 16500, "seek " + pos);
                 check((Integer)field(field(a,"lyricPane"),"active") == 2, "seek highlight");
-                call(a,"setTimer",-1);
+                call(a,"timerDialog");
+            });
+            SystemClock.sleep(500);
+            main(() -> {
+                Switch toggle = (Switch)timerControl("到点后播完当前歌曲");
+                check(toggle.isChecked(), "default enabled");
+                toggle.performClick();
+                timerControl("15 分钟").performClick();
+                check(!(Boolean)call(service,"finishTrackOnTimeout"), "switch off");
+                expire(service);
+                check(!(Boolean)call(service,"playing") && call(service,"sleepLabel").equals(""), "immediate pause");
+                call(service,"toggle");
+                call(a,"timerDialog");
+            });
+            SystemClock.sleep(500);
+            main(() -> {
+                Switch toggle = (Switch)timerControl("到点后播完当前歌曲");
+                check(!toggle.isChecked(), "remember switch");
+                toggle.performClick();
+                timerControl("30 分钟").performClick();
+                expire(service);
+                check((Boolean)call(service,"playing") && (Boolean)field(service,"sleepAtEnd"),"wait with repeat");
+                call(a,"setTimer",0);
+                check(((android.media.MediaPlayer)field(service,"player")).isLooping(),"repeat restored on cancellation");
+                call(a,"setTimer",15);
+                expire(service);
                 call(service, "seek", 88600);
             });
             result.putString("tap","PASS");
@@ -122,19 +182,38 @@ public final class PlayerCheck extends Instrumentation {
             main(() -> {
                 check(!(Boolean)call(service,"playing"), "stop after song");
                 check(call(service,"sleepLabel").equals(""), "auto clear");
-                call(service, "setMode", original);
-                call(a, "playLocal", Collections.singletonList(song), 0);
+                call(service, "setMode", sequential);
+                call(a, "playLocal", Arrays.asList(song,second,song), 0);
                 call(a, "setTimer", 1);
             });
             result.putString("endOfTrack","PASS");
             SystemClock.sleep(2000);
-            main(() -> { check((Boolean)call(service,"playing"),"restart"); a.moveTaskToBack(true); });
-            SystemClock.sleep(60100);
             main(() -> {
-                int pos = (Integer)call(service,"position");
-                check(!(Boolean)call(service,"playing") && pos > 54500 && pos < 62500, "timed pause " + pos);
+                check((Boolean)call(service,"playing"),"restart");
+                long before = (Long)field(service,"sleepDeadline");
+                call(service,"setFinishTrackOnTimeout",false);
+                call(service,"setFinishTrackOnTimeout",true);
+                call(service,"next",true);
+                check(before == (Long)field(service,"sleepDeadline"),"original deadline retained");
+            });
+            SystemClock.sleep(1300);
+            main(() -> {
+                check(call(service,"current")==second && (Boolean)call(service,"playing"),"second track");
+                a.moveTaskToBack(true);
+            });
+            SystemClock.sleep(59000);
+            main(() -> {
+                check((Boolean)call(service,"playing") && (Boolean)field(service,"sleepAtEnd"),"wait at deadline");
+                check(call(service,"current")==second,"song at deadline");
+                result.putInt("stillPlayingAtMs",(Integer)call(service,"position"));
+            });
+            // Let the 90-second fixture finish at normal speed, without seeking past the deadline.
+            SystemClock.sleep(33000);
+            main(() -> {
+                check(!(Boolean)call(service,"playing") && call(service,"current")==second, "no auto advance");
                 check(call(service,"sleepLabel").equals(""), "countdown cleared");
-                result.putInt("backgroundPauseMs",pos);
+                call(service,"setMode",original);
+                result.putString("timerToggleAndBackground","PASS");
             });
             finish(-1,result);
         } catch (Throwable error) {

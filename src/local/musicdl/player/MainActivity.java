@@ -2007,13 +2007,54 @@ public class MainActivity extends Activity {
     private void timerDialog() {
         if (service == null) return;
         String timer = service.sleepLabel();
-        new AlertDialog.Builder(this).setTitle(timer.isEmpty() ? "定时关闭" : "定时关闭 · " + timer)
-            .setItems(new String[]{"播完这首", "15 分钟", "30 分钟", "45 分钟", "60 分钟", "90 分钟", "自定义分钟数"},
-                (dialog, which) -> {
-                    if (which == 6) customTimer();
-                    else setTimer(new int[]{-1, 15, 30, 45, 60, 90}[which]);
-                }).setNegativeButton("返回", null)
-            .setNeutralButton(timer.isEmpty() ? null : "取消定时", (d, which) -> setTimer(0)).show();
+        LinearLayout panel = column();
+        panel.setPadding(dp(20), dp(10), dp(20), dp(4));
+        android.widget.Switch finish = new android.widget.Switch(this);
+        finish.setText("到点后播完当前歌曲");
+        finish.setTextSize(16);
+        finish.setTextColor(INK);
+        finish.setMinHeight(dp(48));
+        finish.setSwitchPadding(dp(12));
+        finish.setChecked(service.finishTrackOnTimeout());
+        panel.addView(finish, new LinearLayout.LayoutParams(-1, -2));
+        TextView hint = text("", 13, MUTED, false);
+        hint.setPadding(0, 0, 0, dp(16));
+        panel.addView(hint);
+        Runnable explain = () -> hint.setText(finish.isChecked()
+            ? "倒计时结束后，听完正在播放的这首再停。" : "倒计时结束时立即暂停。");
+        explain.run();
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        AlertDialog dialog = new AlertDialog.Builder(this)
+            .setTitle(timer.isEmpty() ? "定时关闭" : "定时关闭 · " + timer)
+            .setView(scroll).setNegativeButton("返回", null)
+            .setNeutralButton(timer.isEmpty() ? null : "取消定时", (d, which) -> setTimer(0)).create();
+        finish.setOnCheckedChangeListener((v, enabled) -> {
+            explain.run();
+            if (service == null) return;
+            boolean active = !service.sleepLabel().isEmpty();
+            service.setFinishTrackOnTimeout(enabled);
+            refreshPlayer();
+            if (active && service.sleepLabel().isEmpty()) dialog.dismiss();
+        });
+        int[] choices = {15, 30, 45, 60, 90, 0};
+        for (int r = 0; r < 2; r++) {
+            LinearLayout line = row();
+            for (int c = 0; c < 3; c++) {
+                int minutes = choices[3 * r + c];
+                Button choice = button(minutes == 0 ? "自定义" : minutes + " 分钟", false, () -> {
+                    dialog.dismiss();
+                    if (minutes == 0) customTimer(); else setTimer(minutes);
+                });
+                choice.setPadding(0, dp(8), 0, dp(8));
+                choice.setTextSize(14);
+                LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(0, -2, 1);
+                layout.setMargins(dp(3), dp(3), dp(3), dp(3));
+                line.addView(choice, layout);
+            }
+            panel.addView(line);
+        }
+        dialog.show();
     }
 
     private void customTimer() {
@@ -2021,7 +2062,7 @@ public class MainActivity extends Activity {
         field.setInputType(InputType.TYPE_CLASS_NUMBER);
         field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4)});
         field.setHint("1 到 1440 分钟");
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("多少分钟后暂停？")
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("定时多少分钟？")
             .setView(field).setPositiveButton("开始定时", null).setNegativeButton("取消", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             int minutes = 0;
@@ -2034,10 +2075,10 @@ public class MainActivity extends Activity {
 
     private void setTimer(int minutes) {
         if (service == null) return;
-        if (minutes == -1 && service.current() == null) { toast("请先播放歌曲。"); return; }
         service.sleep(minutes);
         refreshPlayer();
-        toast(minutes == 0 ? "已取消定时" : minutes == -1 ? "这首播完后暂停，切歌会取消定时" : minutes + " 分钟后暂停播放");
+        toast(minutes == 0 ? "已取消定时" : minutes + (service.finishTrackOnTimeout()
+            ? " 分钟后，播完当时的歌曲再停" : " 分钟后立即暂停"));
     }
 
     private boolean onlineLyrics() {

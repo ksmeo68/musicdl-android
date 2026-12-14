@@ -72,6 +72,7 @@ public class PlaybackService extends Service {
     private long lastCheckpoint;
     private long sleepDeadline;
     private boolean sleepAtEnd;
+    private boolean pausedByTimer;
     private final Runnable sleepTick = new Runnable() {
         @Override public void run() {
             if (sleepDeadline == 0) return;
@@ -81,16 +82,40 @@ public class PlaybackService extends Service {
                 return;
             }
             sleepDeadline = 0;
-            resumeAfterRestore = false;
-            status = "定时已结束";
-            pause();
+            if (finishTrackOnTimeout() && playing()) {
+                sleepAtEnd = true;
+                // Let the current pass end normally, including in repeat-one mode.
+                player.setLooping(false);
+                return;
+            }
+            pauseForTimer();
         }
     };
 
-    // -1 stops at the end of the current recording, 0 cancels the timer.
+    boolean finishTrackOnTimeout() {
+        return getSharedPreferences("playback", MODE_PRIVATE).getBoolean("finish-track-on-timeout", true);
+    }
+
+    void setFinishTrackOnTimeout(boolean enabled) {
+        getSharedPreferences("playback", MODE_PRIVATE).edit().putBoolean("finish-track-on-timeout", enabled).apply();
+        if (!enabled && sleepAtEnd) {
+            sleep(0);
+            pauseForTimer();
+        }
+    }
+
+    private void pauseForTimer() {
+        // A completion callback may already be queued when the timer pauses at the boundary.
+        pausedByTimer = true;
+        resumeAfterRestore = false;
+        status = "定时已结束";
+        pause();
+    }
+
+    // Replacing or cancelling a timer also clears a pending end-of-track stop.
     void sleep(int minutes) {
         main.removeCallbacks(sleepTick);
-        sleepAtEnd = minutes == -1 && current != null;
+        sleepAtEnd = false;
         sleepDeadline = minutes > 0 ? SystemClock.elapsedRealtime() + minutes * 60000L : 0;
         if (sleepDeadline != 0) main.post(sleepTick);
         if (ready && player != null) player.setLooping(loopTrack());
@@ -99,7 +124,7 @@ public class PlaybackService extends Service {
     private boolean loopTrack() { return !sleepAtEnd && order.mode() == PlaybackOrder.Mode.REPEAT_ONE; }
 
     String sleepLabel() {
-        if (sleepAtEnd) return "播完这首";
+        if (sleepAtEnd) return "播完后停";
         if (sleepDeadline == 0) return "";
         long seconds = Math.max(0L, sleepDeadline - SystemClock.elapsedRealtime() + 999L) / 1000L;
         return String.format(java.util.Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
@@ -280,6 +305,7 @@ public class PlaybackService extends Service {
 
     private void openItem(Item item, File preview, int offset, boolean autoPlay) {
         if (sleepAtEnd && item != current) sleep(0);
+        pausedByTimer = false;
         main.removeCallbacks(widgetTick);
         releasePlayer();
         initialPosition = offset;
@@ -325,7 +351,7 @@ public class PlaybackService extends Service {
                 return true;
             });
             opening.setOnCompletionListener(completed -> {
-                if (completed != player) return;
+                if (completed != player || pausedByTimer) return;
                 if (sleepAtEnd || (sleepDeadline != 0 && SystemClock.elapsedRealtime() >= sleepDeadline)) {
                     sleep(0);
                     status = "播放结束";
@@ -352,6 +378,7 @@ public class PlaybackService extends Service {
     }
 
     private void playbackError(String message) {
+        sleepAtEnd = false;
         releasePlayer();
         audioManager.abandonAudioFocusRequest(focus);
         status = message;
@@ -369,7 +396,7 @@ public class PlaybackService extends Service {
             updateSession();
             return;
         }
-        try { player.start(); applySpeed(); status = ""; }
+        try { player.start(); pausedByTimer = false; applySpeed(); status = ""; }
         catch (IllegalStateException error) { playbackError("手机播放器没有开始播放，请再试一次。"); return; }
         ListeningLibrary.get(this).remember(current);
         updateSession();
