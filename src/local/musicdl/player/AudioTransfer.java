@@ -31,7 +31,7 @@ final class AudioTransfer {
                     out.write(buffer, 0, count);
                     progress.bytes(copied += count, total);
                 }
-                progress.stage("正在校验…");
+                progress.finishing("正在校验音频…");
                 validation.check();
                 return;
             } catch (IOException error) {
@@ -44,7 +44,7 @@ final class AudioTransfer {
             try {
                 progress.stage("正在连接…");
                 copy(url, media, file, cancelled, deadline, progress);
-                progress.stage("正在校验…");
+                progress.finishing("正在校验音频…");
                 validation.check();
                 return;
             } catch (InterruptedIOException error) {
@@ -85,7 +85,7 @@ final class AudioTransfer {
                 }
             }
             if (written == 0 || (expectedBytes >= 0 && written != expectedBytes))
-                throw new IOException("音频没有传输完整。");
+                throw new java.io.EOFException("音频没有传输完整。");
         } finally { conn.disconnect(); }
     }
 

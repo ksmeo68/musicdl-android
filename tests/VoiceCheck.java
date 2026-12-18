@@ -76,6 +76,21 @@ public final class VoiceCheck extends Instrumentation {
         call(transfer,"stage","正在校验…");
         SystemClock.sleep(450);
         check(bar.isIndeterminate() && caption.getText().toString().contains("校验"),"verification");
+        long now = System.nanoTime();
+        call(transfer,"sample",0L,4000000L,-1,-1,now);
+        call(transfer,"sample",1000000L,4000000L,-1,-1,now + 1000000000L);
+        String speed = (String)field(call(transfer,"read"),"label");
+        check(speed.contains("1.0 MB/s") && speed.contains("约剩 3 秒"),"speed and ETA: " + speed);
+        call(transfer,"stage","新连接");
+        call(transfer,"sample",0L,-1L,-1,-1,now - 7000000000L);
+        call(transfer,"sample",100000L,-1L,-1,-1,now - 6000000000L);
+        String waiting = (String)field(call(transfer,"read"),"label");
+        check(waiting.contains("等待数据") && !waiting.contains("/s") && !waiting.contains("%"),"stall: "+waiting);
+        call(transfer,"bytes",200000L,-1L);
+        check(!((String)field(call(transfer,"read"),"label")).contains("等待"),"resumed");
+        call(transfer,"finishing","正在保存到手机…");
+        SystemClock.sleep(450);
+        check(!bar.isIndeterminate() && bar.getProgress()==100 && caption.getText().toString().contains("保存"),"save stage");
         runOnMainSync(() -> ((android.view.ViewGroup)views[0].getParent()).removeView(views[0]));
         result.putString("progress","PASS");
     }
@@ -88,6 +103,7 @@ public final class VoiceCheck extends Instrumentation {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             SystemClock.sleep(1000);
             checkProgress(activity,result);
+            if ("true".equals(args.getString("progressOnly"))) { finish(-1,result); return; }
             Object voice = field(activity,"voice");
             BooleanSupplier no = () -> false;
             Consumer<String> progress = text -> android.util.Log.i("VoiceCheck",text);

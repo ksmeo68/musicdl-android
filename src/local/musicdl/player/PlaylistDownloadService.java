@@ -52,12 +52,25 @@ public final class PlaylistDownloadService extends Service {
             errors = new String[uris.length];
         }
 
+        int failed() {
+            int n = 0;
+            for (int i = 0; i < errors.length; i++) if (uris[i] == null && errors[i] != null) n++;
+            return n;
+        }
+
+        // Both Android notifications and the in-app bar count songs in the playlist.
+        String counts() {
+            int failed = failed();
+            return "成功 " + completed + "/" + uris.length + "  ·  失败 " + failed
+                + "  ·  剩余 " + (uris.length - completed - failed);
+        }
+
         String summary() {
             int count = uris.length;
-            if (running) return (cancel ? "正在停止" : "正在下载") + " · 成功 " + completed + "/" + count
-                + " · 第 " + (index + 1) + "/" + count + " 首  " + list.songs.get(index).title;
+            if (running) return (cancel ? "正在停止 · " : "") + counts()
+                + "\n第 " + (index + 1) + " 首 · " + list.songs.get(index).title;
             if (!problem.isEmpty()) return problem;
-            if (resumePending) return "上次下载中断 · 已完成 " + completed + "/" + count + " · 点此继续";
+            if (resumePending) return "上次下载中断 · 已完成 " + completed + "/" + count;
             return (completed == count ? "下载完成" : cancel ? "已停止" : completed == 0 ? "未下载成功" : "部分歌曲未完成")
                 + " · 新下载 " + (completed - reused) + " · 已有 " + reused
                 + (completed == count ? "" : " · 未完成 " + (count - completed));
@@ -84,6 +97,7 @@ public final class PlaylistDownloadService extends Service {
             errors[i] = null;
             completed++;
             if (wasReused) reused++;
+            if (completed == uris.length) resumePending = false;
             problem = "";
             checkpoint(context, false);
             return true;
@@ -138,6 +152,8 @@ public final class PlaylistDownloadService extends Service {
         if (previous != null && (previous.running || SongDownloadService.repairing(previous, -1))) return false;
         current = job;
         job.cancel = false;
+        job.index = 0;
+        while (job.index + 1 < job.uris.length && job.uris[job.index] != null) job.index++;
         job.transfer.stage("正在准备…");
         job.running = true;
         job.resumePending = true;
@@ -214,7 +230,7 @@ public final class PlaylistDownloadService extends Service {
 
     private Notification notification() {
         return support.progress(active.list.name, active.summary() + "\n" + active.transfer.read().label,
-            active.uris.length, active.index);
+            active.uris.length, active.completed);
     }
 
     private void next(Job job, SharedSongResolver resolver, int from, boolean recovering) {

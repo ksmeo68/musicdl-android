@@ -84,10 +84,10 @@ public class MainActivity extends Activity {
     private static final int PLAYLIST_BACKUP_FOLDER = 19;
     private static final int IMPORT_PLAYLIST = 20, SAVE_PLAYLIST = 21;
     private Uri outgoingPlaylist;
-    private Button sharedStatus;
-    private ProgressBar playlistProgress;
-    private DownloadView sharedTransfer;
-    private String sharedState;
+    private PlaylistCard sharedStatus;
+    private Button downloadButton;
+    private DownloadPanel downloads;
+    private long lastPlaylistRender;
     private int displayedCount;
     private boolean displayedRunning;
 
@@ -296,7 +296,17 @@ public class MainActivity extends Activity {
         TextView brand = text("musicdl 音乐", 16, INK, true);
         LinearLayout.LayoutParams brandMargin = new LinearLayout.LayoutParams(-2, -2);
         brandMargin.leftMargin = dp(8);
+        brandMargin.width = 0;
+        brandMargin.weight = 1;
+        limitText(brand, 1);
         brandBar.addView(brand, brandMargin);
+        downloadButton = button("下载", false, this::showDownloads);
+        downloadButton.setTextColor(ACCENT);
+        downloadButton.setCompoundDrawablesWithIntrinsicBounds(new MusicIcon(Shape.DOWNLOAD, dp(17), ACCENT), null, null, null);
+        downloadButton.setCompoundDrawablePadding(dp(5));
+        downloadButton.setBackground(touchBackground(TINT, 18));
+        downloadButton.setPadding(dp(13), 0, dp(13), 0);
+        brandBar.addView(downloadButton, new LinearLayout.LayoutParams(-2, dp(36)));
         root.addView(brandBar, new LinearLayout.LayoutParams(-1, dp(41)));
 
         FrameLayout stage = new FrameLayout(this);
@@ -862,9 +872,12 @@ public class MainActivity extends Activity {
             TransferProgress transfer = SongDownloadService.progress(key(item));
             boolean pending = transfer != null;
             if (pending) title.addView(new DownloadView(transfer, true));
-            ImageButton save = iconButton(Shape.DOWNLOAD, pending ? "下载中…" : "下载", 19, INK, () -> download(item));
-            save.setEnabled(!pending);
-            save.setAlpha(pending ? .4f : 1f);
+            boolean saved = !pending && getSharedPreferences("downloads", MODE_PRIVATE).contains(key(item));
+            if (saved) title.addView(text("下载过 · 可加入其他歌单", 11, ACCENT, false));
+            ImageButton save = iconButton(pending ? Shape.MORE : Shape.DOWNLOAD,
+                pending ? "查看下载任务" : saved ? "加入其他歌单" : "下载", 19, pending || saved ? ACCENT : INK,
+                () -> { if (pending) showDownloads(); else download(item); });
+            if (pending) save.setBackground(touchBackground(TINT, 16));
             entry.addView(save, new LinearLayout.LayoutParams(dp(41), dp(48)));
             if (!item.page().isEmpty()) {
                 ImageButton source = iconButton(Shape.LINK, "打开来源", 17, MUTED, () -> openPage(item.page()));
@@ -934,7 +947,10 @@ public class MainActivity extends Activity {
                 }).setNegativeButton("取消", null).show();
             return;
         }
-        chooseDownloadPlaylists(track, new LinkedHashSet<>());
+        Set<String> remembered = new LinkedHashSet<>(getSharedPreferences("download-options", MODE_PRIVATE)
+            .getStringSet("playlists", Collections.emptySet()));
+        remembered.removeIf(id -> playlists.find(id) == null);
+        chooseDownloadPlaylists(track, remembered);
     }
 
     private void chooseDownloadPlaylists(MusicSources.Track track, Set<String> selectedIds) {
@@ -982,9 +998,12 @@ public class MainActivity extends Activity {
             toast("歌曲已在队列中或任务已更改，请查看下载进度。");
             return;
         }
+        if (repair == null) getSharedPreferences("download-options", MODE_PRIVATE).edit()
+            .putStringSet("playlists", new LinkedHashSet<>(destinations)).apply();
         repairJob = null;
         requestDownloadNotifications();
-        toast("已加入后台下载");
+        updateDownloadButton();
+        toast("已加入队列 · 点右上角「下载」查看");
         if (page == Page.SEARCH) renderSearch();
     }
 
@@ -997,10 +1016,240 @@ public class MainActivity extends Activity {
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 23);
     }
 
+    private String downloadLabel() {
+        int pending = SongDownloadService.queue().size();
+        PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
+        if (job != null && job.running) pending++;
+        if (pending > 0) return "下载中 " + pending;
+        if (job != null && job.completed < job.uris.length && playlists.find(job.id) != null) return "有未完成";
+        return "下载";
+    }
+
+    private void updateDownloadButton() {
+        String label = downloadLabel();
+        if (!label.contentEquals(downloadButton.getText())) downloadButton.setText(label);
+    }
+
+    private void showDownloads() {
+        if (downloads != null || dead) return;
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(), 0);
+        downloads = new DownloadPanel();
+        downloads.show();
+    }
+
+    private String destinationNames(Set<String> ids) {
+        List<String> names = new ArrayList<>();
+        for (String id : ids) {
+            PlaylistLibrary.Playlist dest = playlists.find(id);
+            if (dest != null) names.add(dest.name());
+        }
+        return names.isEmpty() ? "原歌单已删除" : TextUtils.join("、", names);
+    }
+
+    private void retryDownload(DownloadHistory.Entry entry) {
+        PlaylistDownloadService.Job job = entry.repair;
+        Set<String> ids = new LinkedHashSet<>(entry.destinations);
+        ids.removeIf(id -> playlists.find(id) == null);
+        if (entry.retry == null || ids.isEmpty() || (job != null &&
+                (job != PlaylistDownloadService.get(this) || job.uris[entry.index] != null))) {
+            downloads.sheet.dismiss();
+            setPlayerExpanded(false);
+            repairJob = null;
+            query = entry.title;
+            show(Page.SEARCH);
+            search(query);
+            return;
+        }
+        if (job != null && job.running) { toast("歌单正在下载，请稍候"); return; }
+        if (!SongDownloadService.enqueue(this, entry.retry, ids, desktopToken, null, job, entry.index)) {
+            toast("暂时无法加入队列，请检查下载任务");
+            return;
+        }
+        DownloadHistory.get(this).remove(entry);
+        DownloadHistory.save(this);
+        if (page == Page.SEARCH) renderSearch();
+        requestDownloadNotifications();
+        downloads.refresh();
+    }
+
+    private final class DownloadPanel {
+        final android.app.Dialog sheet = new android.app.Dialog(MainActivity.this);
+        final LinearLayout content = column();
+        final ScrollView scroll = new ScrollView(MainActivity.this);
+        private PlaylistCard card;
+        private int revision = -1;
+        private PlaylistDownloadService.Job playlist;
+        private boolean wasRunning;
+        private boolean wasSaving;
+
+        void show() {
+            sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+            LinearLayout panel = column();
+            panel.setBackground(round(PAPER, 24));
+            panel.setPadding(dp(18), dp(12), dp(18), dp(12));
+            LinearLayout top = row();
+            top.addView(text("下载管理", 22, INK, true), weighted(1));
+            top.addView(button("关闭", false, sheet::dismiss));
+            panel.addView(top);
+            scroll.addView(content);
+            scroll.setVerticalScrollBarEnabled(false);
+            panel.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+            sheet.setContentView(panel);
+            sheet.setOnDismissListener(d -> { if (downloads == this) downloads = null; });
+            android.view.Window window = sheet.getWindow();
+            window.setBackgroundDrawableResource(android.R.color.transparent);
+            window.setGravity(Gravity.BOTTOM);
+            sheet.show();
+            int height = root.getHeight() > 0 ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
+            window.setLayout(-1, Math.min(dp(720), (int)(height * .86)));
+            refresh();
+        }
+
+        private LinearLayout heading(String name) {
+            LinearLayout head = row();
+            head.setPadding(0, dp(14), 0, dp(7));
+            head.addView(text(name, 14, MUTED, true), weighted(1));
+            content.addView(head);
+            return head;
+        }
+
+        private LinearLayout tile() {
+            LinearLayout tile = column();
+            tile.setBackground(round(Color.WHITE, 15));
+            tile.setPadding(dp(14), dp(10), dp(12), dp(10));
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+            layout.bottomMargin = dp(7);
+            content.addView(tile, layout);
+            return tile;
+        }
+
+        private LinearLayout titleRow(LinearLayout tile, String title, String subtitle) {
+            LinearLayout row = row();
+            LinearLayout labels = trackText(title, subtitle);
+            labels.setPadding(0, dp(2), dp(6), dp(2));
+            row.addView(labels, weighted(1));
+            tile.addView(row);
+            return row;
+        }
+
+        private void task(SongDownloadService.Task task, int position) {
+            LinearLayout tile = tile();
+            String detail = (position == 0 ? task.track.label : "排队第 " + position + " 首")
+                + " · " + destinationNames(task.destinations);
+            LinearLayout row = titleRow(tile, task.track.title, detail);
+            if (!task.saving && !task.cancel) {
+                Button cancel = button(position == 0 ? "取消" : "移除", false, () -> {
+                    if (SongDownloadService.cancelOne(MainActivity.this, task)) refresh();
+                });
+                cancel.setContentDescription((position == 0 ? "取消下载 " : "移出队列 ") + task.track.title);
+                row.addView(cancel);
+            }
+            if (task.cancel) tile.addView(text("正在取消，等待连接关闭…", 12, MUTED, false));
+            else if (position == 0) tile.addView(new DownloadView(task.progress, true));
+        }
+
+        private void result(DownloadHistory.Entry item) {
+            LinearLayout tile = tile();
+            String when = android.text.format.DateUtils.formatDateTime(MainActivity.this, item.time,
+                android.text.format.DateUtils.FORMAT_SHOW_TIME | android.text.format.DateUtils.FORMAT_SHOW_DATE
+                | android.text.format.DateUtils.FORMAT_NO_YEAR);
+            LinearLayout row = titleRow(tile, item.title, item.status + " · " + when);
+            if (item.canRetry()) {
+                Button retry = button(item.retry == null ? "重新搜索" : "重试", item.status.equals("失败"),
+                    () -> retryDownload(item));
+                retry.setContentDescription(retry.getText() + " " + item.title);
+                row.addView(retry);
+                if (!item.reason.isEmpty()) {
+                    TextView error = text(item.reason, 13, 0xffa83b35, false);
+                    error.setPadding(0, dp(5), 0, 0);
+                    tile.addView(error);
+                }
+            } else {
+                for (String id : item.destinations) if (playlists.find(id) != null) {
+                    row.addView(button("看歌单", false, () -> {
+                        sheet.dismiss();
+                        setPlayerExpanded(false);
+                        openPlaylist(playlists.find(id));
+                    }));
+                    break;
+                }
+            }
+            TextView details = text(item.source + " · " + destinationNames(item.destinations), 12, MUTED, false);
+            details.setPadding(0, dp(4), 0, 0);
+            limitText(details, 2);
+            tile.addView(details);
+        }
+
+        void refresh() {
+            PlaylistDownloadService.Job job = PlaylistDownloadService.get(MainActivity.this);
+            if (job != null && playlists.find(job.id) == null) job = null;
+            Collection<SongDownloadService.Task> tasks = SongDownloadService.queue();
+            boolean saving = !tasks.isEmpty() && tasks.iterator().next().saving;
+            boolean running = job != null && job.running;
+            if (revision == SongDownloadService.queueRevision && job == playlist && running == wasRunning
+                    && saving == wasSaving) {
+                if (card != null) card.refresh();
+                return;
+            }
+            wasSaving = saving;
+            revision = SongDownloadService.queueRevision;
+            playlist = job;
+            wasRunning = running;
+            card = null;
+            content.removeAllViews();
+            if (!tasks.isEmpty()) {
+                heading("正在下载" + (tasks.size() > 1 ? "  ·  另有 " + (tasks.size()-1) + " 首排队" : ""));
+                task(tasks.iterator().next(), 0);
+            }
+            if (job != null) {
+                heading("分享歌单");
+                card = new PlaylistCard(job, true);
+                content.addView(card);
+            }
+            if (tasks.size() > 1) {
+                heading("等待下载");
+                int pos = 0;
+                for (SongDownloadService.Task task : tasks) {
+                    if (pos > 0) task(task, pos);
+                    pos++;
+                }
+            }
+            List<DownloadHistory.Entry> history = DownloadHistory.get(MainActivity.this);
+            if (!history.isEmpty()) {
+                LinearLayout head = heading("最近单曲  ·  " + history.size());
+                head.addView(button("清空记录", false, () -> new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("清空单曲记录？").setMessage("已保存的音乐、歌单和正在下载的任务都会保留。")
+                    .setPositiveButton("清空记录", (d, i) -> {
+                        DownloadHistory.clear(MainActivity.this);
+                        revision = -1;
+                        refresh();
+                    }).setNegativeButton("取消", null).show()));
+                for (DownloadHistory.Entry item : history) result(item);
+            }
+            if (content.getChildCount() == 0) {
+                LinearLayout empty = column();
+                empty.setGravity(Gravity.CENTER_HORIZONTAL);
+                empty.setPadding(0, dp(72), 0, dp(24));
+                empty.addView(badge(Shape.DOWNLOAD, 52, TINT, ACCENT), new LinearLayout.LayoutParams(dp(52), dp(52)));
+                TextView title = text("还没有下载任务", 18, INK, true);
+                title.setPadding(0, dp(18), 0, dp(6));
+                empty.addView(title);
+                empty.addView(text("在搜歌页点下载，选择要加入的歌单", 14, MUTED, false));
+                content.addView(empty);
+            }
+            TextView footer = hint();
+            footer.setText("保存位置  ·  Music/musicdl/");
+            footer.setGravity(Gravity.CENTER);
+            content.addView(footer);
+        }
+    }
+
     private void refreshDownloads() {
+        updateDownloadButton();
+        if (downloads != null) downloads.refresh();
         if (songRevision == SongDownloadService.revision) return;
         songRevision = SongDownloadService.revision;
-        toast(SongDownloadService.lastMessage);
+        if (downloads == null) toast(SongDownloadService.lastMessage);
         if (page == Page.SEARCH) renderSearch();
         if (page == Page.PLAYLISTS) renderPlaylistPage();
         if (hasLibraryView() && permitted()) loadLibrary();
@@ -1206,9 +1455,9 @@ public class MainActivity extends Activity {
         String action = intent.getAction();
         if (DownloadSupport.SINGLES.equals(action)) {
             setPlayerExpanded(false);
-            openPlaylist(null);
-            if (!SongDownloadService.lastMessage.isEmpty()) toast(SongDownloadService.lastMessage);
+            showDownloads();
         } else if (DownloadSupport.PLAYLIST.equals(action)) {
+            if (downloads != null) downloads.sheet.dismiss();
             PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
             setPlayerExpanded(false);
             openPlaylist(job == null ? null : playlists.find(job.id));
@@ -1333,8 +1582,13 @@ public class MainActivity extends Activity {
         sharedStatus = null;
         PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
         if (job == null || playlists.find(job.id) == null || (openedPlaylist != null && !openedPlaylist.id.equals(job.id))) return;
-        sharedStatus = button("", false, () -> {
-            if (openedPlaylist == null) { openPlaylist(playlists.find(job.id)); return; }
+        sharedStatus = new PlaylistCard(job, false);
+        body.addView(sharedStatus, new LinearLayout.LayoutParams(-1, -2));
+        displayedCount = job.completed;
+        displayedRunning = job.running;
+    }
+
+    private void manageDownload(PlaylistDownloadService.Job job) {
             if (job.running) {
                 new AlertDialog.Builder(this).setTitle("停止下载？").setMessage("已加入歌单的歌曲会保留，可稍后继续。")
                     .setPositiveButton("停止下载", (d, i) -> PlaylistDownloadService.requestStop(this, job)).setNegativeButton("继续下载", null).show();
@@ -1355,7 +1609,7 @@ public class MainActivity extends Activity {
                 }).setPositiveButton("重试未完成项", (d, i) -> {
                     if (!PlaylistDownloadService.start(this, job)) toast("暂时无法重试。");
                     else requestDownloadNotifications();
-                    renderPlaylistPage();
+                    if (page == Page.PLAYLISTS) renderPlaylistPage();
                 }).setNeutralButton("复制详情", (d, i) -> {
                     StringBuilder report = new StringBuilder("musicdl · ").append(job.summary());
                     for (String row : job.pending()) {
@@ -1367,40 +1621,87 @@ public class MainActivity extends Activity {
                     if (Build.VERSION.SDK_INT < 33) toast("已复制未完成的歌名和原因");
                 }).setNegativeButton("关闭", null).show();
             } else toast("整张歌单已处理完成。");
-        });
-        sharedStatus.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        limitText(sharedStatus, 2);
-        body.addView(sharedStatus, new LinearLayout.LayoutParams(-1, -2));
-        playlistProgress = downloadBar();
-        body.addView(playlistProgress, new LinearLayout.LayoutParams(-1, dp(8)));
-        sharedTransfer = new DownloadView(job.transfer, true);
-        body.addView(sharedTransfer, new LinearLayout.LayoutParams(-1, -2));
-        sharedState = "";
-        displayedCount = job.completed;
-        displayedRunning = job.running;
-        updateSharedStatus();
     }
 
     private void updateSharedStatus() {
         if (page != Page.PLAYLISTS || sharedStatus == null) return;
         PlaylistDownloadService.Job job = PlaylistDownloadService.get(this);
-        if (job == null) return;
-        PlaylistLibrary.Playlist destination = playlists.find(job.id);
-        if (destination == null) return;
-        playlistProgress.setMax(Math.max(1, job.uris.length));
-        playlistProgress.setProgress(job.completed);
-        playlistProgress.setContentDescription("已完成 " + job.completed + " 首，共 " + job.uris.length + " 首");
-        sharedTransfer.setVisibility(job.running && !job.cancel ? View.VISIBLE : View.GONE);
-        String state = (openedPlaylist == null ? destination.name() + " · " : "") + job.summary()
-            + (openedPlaylist == null ? "  ›" : job.running ? "  · 点此停止" : job.completed < job.uris.length ? "  · 查看详情" : "");
-        if (!sharedState.equals(state)) {
-            sharedStatus.setText(state);
-            sharedState = state;
-        }
-        if (displayedCount != job.completed || displayedRunning != job.running) {
-            displayedCount = job.completed;
-            displayedRunning = job.running;
+        if (job == null || playlists.find(job.id) == null) return;
+        sharedStatus.refresh();
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (displayedRunning != job.running ||
+                (displayedCount != job.completed && (!job.running || now - lastPlaylistRender >= 1200))) {
+            lastPlaylistRender = now;
             renderPlaylistPage();
+        }
+    }
+
+    private final class PlaylistCard extends LinearLayout {
+        final PlaylistDownloadService.Job job;
+        final TextView count = text("", 13, INK, true);
+        final TextView detail = text("", 12, MUTED, false);
+        final ProgressBar total = downloadBar();
+        final Button action;
+        final DownloadView transfer;
+        int index = -1, completed = -1;
+        String last = "";
+
+        PlaylistCard(PlaylistDownloadService.Job job, boolean inPanel) {
+            super(MainActivity.this);
+            this.job = job;
+            setOrientation(VERTICAL);
+            setBackground(round(Color.WHITE, 16));
+            setPadding(dp(14), dp(10), dp(14), dp(10));
+            LinearLayout head = row();
+            PlaylistLibrary.Playlist playlist = playlists.find(job.id);
+            boolean link = inPanel || openedPlaylist == null;
+            TextView name = text(link ? playlist.name() + "  ›" : "歌单下载", 15, link ? ACCENT : INK, true);
+            limitText(name, 1);
+            if (link) {
+                name.setMinimumHeight(dp(40));
+                name.setGravity(Gravity.CENTER_VERTICAL);
+                name.setOnClickListener(v -> {
+                    if (downloads != null) downloads.sheet.dismiss();
+                    setPlayerExpanded(false);
+                    openPlaylist(playlists.find(job.id));
+                });
+            }
+            head.addView(name, weighted(1));
+            action = button("", false, () -> {
+                if (downloads != null) downloads.sheet.dismiss();
+                manageDownload(job);
+            });
+            head.addView(action);
+            addView(head);
+            count.setPadding(0, dp(6), 0, dp(4));
+            addView(count);
+            total.setMax(job.uris.length);
+            addView(total, new LinearLayout.LayoutParams(-1, dp(10)));
+            detail.setPadding(0, dp(6), 0, 0);
+            limitText(detail, 3);
+            addView(detail);
+            transfer = new DownloadView(job.transfer, true);
+            addView(transfer);
+            refresh();
+        }
+        void refresh() {
+            String status = job.summary();
+            if (last.equals(status) && completed == job.completed && index == job.index) return;
+            last = status;
+            index = job.index;
+            String counts = job.counts();
+            count.setText(counts);
+            total.setContentDescription("歌单 " + counts);
+            total.setProgress(job.completed, completed >= 0 && job.completed > completed);
+            completed = job.completed;
+            action.setVisibility(job.running || completed < job.uris.length ? VISIBLE : GONE);
+            action.setText(job.running ? (job.cancel ? "正在停止" : "停止") : "查看未完成");
+            action.setEnabled(!job.running || !job.cancel);
+            boolean active = job.running && !job.cancel;
+            detail.setText(active ? "第 " + (job.index + 1) + " 首 · " + job.list.songs.get(job.index).title
+                : job.running ? "正在停止，已加入歌单的歌曲会保留" : status);
+            transfer.setVisibility(active ? VISIBLE : GONE);
+            if (active) transfer.refresh();
         }
     }
 
@@ -2142,6 +2443,7 @@ public class MainActivity extends Activity {
         menu.addView(label);
         boolean hasItem = service != null && service.current() != null;
         String timer = service == null ? "" : service.sleepLabel();
+        addSetting(menu, sheet, "下载管理", downloadLabel(), true, this::showDownloads);
         addSetting(menu, sheet, "定时关闭", timer.isEmpty() ? "未开启" : timer, service != null, this::timerDialog);
         addSetting(menu, sheet, "单曲音量", hasItem ? service.volume() + "%" : "未播放", hasItem && service.canPlay(), this::volumeDialog);
         addSetting(menu, sheet, "单曲倍速", hasItem ? String.format(Locale.ROOT, "%.2f×", service.speed()) : "未播放", hasItem, this::speedDialog);
@@ -2678,9 +2980,15 @@ public class MainActivity extends Activity {
     private ProgressBar downloadBar() {
         ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(100);
+        android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
+            new android.graphics.drawable.Drawable[]{round(TINT, 5),
+                new android.graphics.drawable.ScaleDrawable(round(ACCENT, 5), Gravity.START, 1f, -1f)});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        bar.setProgressDrawable(layers);
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(TINT));
         bar.setProgressTintList(ColorStateList.valueOf(ACCENT));
         bar.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
-        bar.setProgressBackgroundTintList(ColorStateList.valueOf(RULE));
         return bar;
     }
 
@@ -2704,10 +3012,14 @@ public class MainActivity extends Activity {
         void refresh() {
             TransferProgress.State next = transfer.read();
             if (displayed == next) return;
+            boolean animate = displayed != null && displayed.percent >= 0 && next.percent > displayed.percent;
             displayed = next;
+            bar.setVisibility(next.label.equals("排队中…") ? GONE : VISIBLE);
             bar.setIndeterminate(next.percent < 0);
-            if (next.percent >= 0) bar.setProgress(next.percent);
+            if (next.percent >= 0) bar.setProgress(next.percent, animate);
+            bar.setContentDescription(next.label);
             caption.setVisibility(showStage || next.percent >= 0 ? VISIBLE : GONE);
+            caption.setTextColor(next.waiting ? 0xff975017 : ACCENT);
             caption.setText(next.label);
         }
         @Override public void run() {
@@ -2888,6 +3200,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         dead = true;
+        if (downloads != null) downloads.sheet.dismiss();
         stopVoice = true;
         lyricRequest++;
         if (voiceDialog != null) voiceDialog.dismiss();

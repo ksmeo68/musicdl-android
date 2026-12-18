@@ -42,6 +42,7 @@ final class DownloadSupport {
         PendingIntent open = PendingIntent.getActivity(owner, id, intent,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(owner, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_download)
+            .setColor(0xff6746ce)
             .setContentTitle(title).setContentText(text).setContentIntent(open)
             .setStyle(new Notification.BigTextStyle().bigText(text)).setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_PROGRESS);
@@ -50,6 +51,8 @@ final class DownloadSupport {
         PendingIntent cancel = PendingIntent.getService(owner, id,
             new Intent(owner, owner.getClass()).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = base(title, text);
+        if (max > 0 && done < max) builder.setSubText(id == 41 ? "成功 " + done + "/" + max
+            : TransferProgress.percent(done, max) + "%");
         if (android.os.Build.VERSION.SDK_INT >= 31)
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         return builder.setOngoing(true).setProgress(max, done, max <= 0)

@@ -131,7 +131,7 @@ final class SharedSongResolver {
         try {
             if (stopped.getAsBoolean()) throw new IOException("已停止");
             if (audio.media.preview) throw new IOException("只有试听片段");
-            progress.stage("正在保存…");
+            progress.finishing("正在保存到手机…");
             return SongDownloads.save(context, track, audio);
         } finally { audio.release(); }
     }

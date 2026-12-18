@@ -99,6 +99,7 @@ public final class DownloadCheck extends Instrumentation {
         }
         throw new AssertionError(label);
     }
+    private static volatile boolean rejectNext, slow;
     private static void serve(ServerSocket server) {
         byte[] audio = silence();
         while (!server.isClosed()) {
@@ -108,12 +109,17 @@ public final class DownloadCheck extends Instrumentation {
                 String line;
                 while((line=input.readLine())!=null && !line.isEmpty()) {}
                 OutputStream out = client.getOutputStream();
+                if (rejectNext) {
+                    rejectNext = false;
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes("US-ASCII"));
+                    continue;
+                }
                 out.write(("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: "
                     +audio.length+"\r\nConnection: close\r\n\r\n").getBytes("US-ASCII"));
                 for(int i=0;i<audio.length;i+=16000) {
                     out.write(audio,i,Math.min(16000,audio.length-i));
                     out.flush();
-                    SystemClock.sleep(95);
+                    SystemClock.sleep(slow ? 200 : 95);
                 }
             } catch(IOException ignored) {}
         }
@@ -249,7 +255,12 @@ public final class DownloadCheck extends Instrumentation {
         results.putString("fineSpeed","PASS: 0.10-4.00x, +/-0.01x, cancel, reset, switch songs, edit while paused");
     }
 
-    @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
+    private boolean capture;
+    @Override public void onCreate(Bundle args) {
+        super.onCreate(args);
+        capture = "true".equals(args.getString("capture"));
+        start();
+    }
     @Override public void onStart() {
         Bundle result = new Bundle();
         try (ServerSocket server = new ServerSocket()) {
@@ -300,6 +311,55 @@ public final class DownloadCheck extends Instrumentation {
             result.putString("background","PASS: two slow transfers, two playlists, duplicate suppression, file size");
             context.startActivity(launch);
             until(() -> (boolean)field(activity,"visible"),"resume");
+            slow = capture;
+            Object extra = track(prefix+"E",url), dropped = track(prefix+"F",url), retry = track(prefix+"G",url);
+            Set<String> single = Collections.singleton((String)field(second,"id"));
+            ui(() -> {
+                for (Object t : Arrays.asList(extra,dropped))
+                    check((boolean)call(service,"enqueue",context,t,single,"",null,null,-1),"enqueue panel");
+                return ((Button)field(activity,"downloadButton")).performClick();
+            });
+            waitForIdleSync();
+            if (capture) {
+                SystemClock.sleep(1200);
+                android.graphics.Bitmap image = getUiAutomation().takeScreenshot();
+                try (FileOutputStream out = new FileOutputStream(new File(context.getExternalFilesDir(null),"download-ui.png"))) {
+                    image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
+                } finally { image.recycle(); }
+            }
+            slow = false;
+            ui(() -> find("移出队列 "+prefix+"F").performClick());
+            check(ui(() -> call(service,"progress",call(dropped,"key"))==null
+                && call(service,"progress",call(extra,"key"))!=null),"wrong task removed");
+            until(() -> (int)call(second,"size")==3,"neighbour cancelled");
+            rejectNext = true;
+            check(ui(() -> (boolean)call(service,"enqueue",context,retry,single,"",null,null,-1)),"enqueue failure");
+            until(() -> call(service,"progress",call(retry,"key"))==null,"failure hung");
+            ui(() -> call(activity,"refreshDownloads"));
+            ui(() -> find("重试 "+prefix+"G").performClick());
+            until(() -> (int)call(second,"size")==4,"retry failed");
+            ui(() -> call(activity,"refreshDownloads"));
+            Object active = track(prefix+"H",url), next = track(prefix+"I",url);
+            ui(() -> {
+                for (Object t : Arrays.asList(active,next))
+                    check((boolean)call(service,"enqueue",context,t,single,"",null,null,-1),"enqueue active cancel");
+                return call(activity,"refreshDownloads");
+            });
+            until(() -> {
+                Object progress = call(service,"progress",call(active,"key"));
+                return progress!=null && (int)field(call(progress,"read"),"percent")>0;
+            },"transfer did not start");
+            ui(() -> find("取消下载 "+prefix+"H").performClick());
+            until(() -> call(service,"progress",call(next,"key"))==null,"queue stalled after cancellation");
+            List<?> after = ui(() -> (List<?>)call(second,"songs"));
+            check(after.size()==5 && field(after.get(4),"title").equals(prefix+"I"),"wrong song after cancellation");
+            result.putString("cancelOne","PASS: active transfer cancelled, next item saved");
+            ui(() -> find("关闭").performClick());
+            String recent = context.getSharedPreferences("recent-song-downloads",0).getString("items","");
+            check(!recent.contains("127.0.0.1") && recent.contains(prefix+"E") && recent.contains("已取消")
+                && recent.contains(prefix+"G") && !recent.contains("HTTP 404"),"unexpected history");
+            check((int)call(first,"size")==2,"retry changed destination");
+            result.putString("panel","PASS: remove one, retry 404, retain destination, persist safe history");
             Object c = track(prefix+"C",url), d = track(prefix+"D",url);
             ui(() -> {
                 for (Object t : Arrays.asList(c,d))
@@ -349,6 +409,7 @@ public final class DownloadCheck extends Instrumentation {
                 return call(batch,"get",context);
             });
             check(((String[])field(repair,"errors"))[0].equals("测试") && (int)field(repair,"completed")==1,"restore");
+            check(call(repair,"counts").equals("成功 1/2  ·  失败 1  ·  剩余 0"),"incorrect totals");
             check(ui(() -> (boolean)call(service,"enqueue",context,a,Collections.singleton(id),"",null,repair,0)),"manual enqueue");
             until(() -> (int)field(repair,"completed")==2,"manual repair");
             List<?> ordered = ui(() -> (List<?>)call(fourth,"songs"));

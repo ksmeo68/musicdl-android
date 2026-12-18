@@ -132,7 +132,7 @@ final class PreviewAudio {
         File kept = null;
         try {
             PhoneSources.fetchHls(media, stream, cancelled, progress);
-            progress.stage("正在校验…");
+            progress.finishing("正在校验音频…");
             checkCancelled(cancelled);
             byte[] signature = new byte[8];
             try (DataInputStream input = new DataInputStream(new FileInputStream(stream))) { input.readFully(signature); }

@@ -46,8 +46,12 @@ public final class PlaylistShareCheck extends Instrumentation {
             Object direct = method(song, "direct").invoke(entry);
             check((Integer) field(direct, "part") == 3);
             check(method(direct.getClass(), "key").invoke(direct).equals("BILI:BV1234567890:p3"));
-            for (String bad : new String[]{template.replace("BILI:BV1234567890:p3", "KUWO:../x"),
-                    template.replace("musicdl-share", "musicdl-playlists"), "{}", "[[[[[[]]]]]]"}) {
+            String obsolete = template.replace("BILI:BV1234567890:p3", "KUWO:../x");
+            Object repaired = read.invoke(null, new ByteArrayInputStream(obsolete.getBytes("UTF-8")));
+            Object cleaned = ((List<?>) field(repaired, "songs")).get(0);
+            check((int)field(repaired,"repaired") == 1 && field(cleaned,"key").equals("")
+                && field(cleaned,"title").equals("Example DJ"));
+            for (String bad : new String[]{template.replace("musicdl-share", "musicdl-playlists"), "{}", "[[[[[[]]]]]]"}) {
                 try { read.invoke(null, new ByteArrayInputStream(bad.getBytes("UTF-8"))); throw new AssertionError(); }
                 catch (InvocationTargetException expected) { check(expected.getCause() instanceof Exception); }
             }
