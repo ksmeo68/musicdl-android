@@ -23,6 +23,7 @@ final class SharedPlaylist {
     static final int LIMIT = 1024 * 1024;
     static final int MAX_TRACKS = 1000;
     final String name;
+    int skipped, repaired;
     final List<Song> songs = new ArrayList<>();
 
     SharedPlaylist(String name) { this.name = clean(name, 80); }
@@ -150,70 +151,175 @@ final class SharedPlaylist {
         return data;
     }
 
-    static SharedPlaylist read(InputStream in) throws Exception {
-        if (in == null) throw new IOException("无法读取歌单。");
+    static final class InvalidPlaylist extends IOException {
+        InvalidPlaylist(String reason) { super(reason); }
+    }
+
+    static SharedPlaylist read(InputStream in) throws IOException {
+        if (in == null) throw new InvalidPlaylist("文件为空或没有读取权限。");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         for (int n; (n = in.read(buffer)) != -1;) {
-            if (out.size() + n > LIMIT) throw new IOException("分享文件超过 1 MB。");
+            if (out.size() + n > LIMIT) throw new InvalidPlaylist("分享文件超过 1 MB，请分成几个歌单。");
             out.write(buffer, 0, n);
         }
-        try (android.util.JsonReader json = new android.util.JsonReader(new java.io.StringReader(out.toString("UTF-8")))) {
+        byte[] bytes = out.toByteArray();
+        java.nio.charset.Charset charset = StandardCharsets.UTF_8;
+        int start = 0;
+        if (bytes.length >= 2 && bytes[0] == (byte) 0xff && bytes[1] == (byte) 0xfe) {
+            charset = StandardCharsets.UTF_16LE;
+            start = 2;
+        } else if (bytes.length >= 2 && bytes[0] == (byte) 0xfe && bytes[1] == (byte) 0xff) {
+            charset = StandardCharsets.UTF_16BE;
+            start = 2;
+        } else if (bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb
+                && bytes[2] == (byte) 0xbf) {
+            start = 3;
+        }
+        String raw;
+        try {
+            raw = charset.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes, start, bytes.length - start)).toString();
+        } catch (java.nio.charset.CharacterCodingException error) {
+            throw new InvalidPlaylist("文件编码无法识别，请重新导出分享歌单。");
+        }
+        return readText(raw);
+    }
+
+    static SharedPlaylist readText(String raw) throws IOException {
+        if (raw.length() > LIMIT) throw new InvalidPlaylist("分享内容超过 1 MB。");
+        String content = raw.trim();
+        if (content.startsWith("\ufeff")) content = content.substring(1).trim();
+        if (content.isEmpty()) throw new InvalidPlaylist("文件没有内容，请重新保存或分享。");
+        if (!content.startsWith("{")) throw new InvalidPlaylist("这不是 musicdl 分享歌单。请选择「分享歌单」导出的文件，而不是音频或备份。");
+        try (android.util.JsonReader json = new android.util.JsonReader(new java.io.StringReader(withoutTrailingCommas(content)))) {
             String format = "", name = "";
-            int version = 0;
+            int version = 0, seen = 0, skipped = 0, repaired = 0;
             List<Song> parsed = new ArrayList<>();
             java.util.Set<String> fields = new java.util.HashSet<>();
             json.beginObject();
             while (json.hasNext()) {
                 String field = json.nextName();
-                if (!fields.add(field)) throw invalid();
                 switch (field) {
-                    case "format": format = json.nextString(); break;
-                    case "version": version = json.nextInt(); break;
-                    case "name": name = clean(json.nextString(), 80); break;
+                    case "format":
+                    case "version":
+                    case "name":
                     case "songs":
+                        if (!fields.add(field)) throw new InvalidPlaylist("歌单含重复字段，请重新导出。");
+                        break;
+                    default: skipValue(json, 0); continue;
+                }
+                switch (field) {
+                    case "format": format = scalar(json).trim(); break;
+                    case "version": version = number(scalar(json)); break;
+                    case "name": name = clean(scalar(json), 80); break;
+                    case "songs":
+                        if (json.peek() != android.util.JsonToken.BEGIN_ARRAY)
+                            throw new InvalidPlaylist("文件里没有可读取的歌曲列表。");
                         json.beginArray();
                         while (json.hasNext()) {
-                            if (parsed.size() >= MAX_TRACKS) throw invalid();
-                            parsed.add(readSong(json));
+                            if (++seen > MAX_TRACKS)
+                                throw new InvalidPlaylist("一次最多导入 1000 首，请分成几个歌单。");
+                            String[] values = readFields(json);
+                            if (values == null) { skipped++; continue; }
+                            String key = values[2].trim(), artist = values[1];
+                            if (!key.isEmpty() && !validKey(key)) { key = ""; repaired++; }
+                            if (artist.contains("://")) artist = "";
+                            Song song = new Song(values[0], artist, key, values[3], number(values[4]));
+                            if (song.title.isEmpty() || song.title.contains("://")) skipped++;
+                            else parsed.add(song);
                         }
                         json.endArray();
                         break;
-                    default: throw invalid();
                 }
             }
             json.endObject();
-            if (json.peek() != android.util.JsonToken.END_DOCUMENT || !format.equals("musicdl-share")
-                    || version != 1 || name.isEmpty() || parsed.isEmpty()) throw invalid();
-            SharedPlaylist result = new SharedPlaylist(name);
+            if (json.peek() != android.util.JsonToken.END_DOCUMENT)
+                throw new InvalidPlaylist("文件末尾还有多余内容，请重新保存原文件。");
+            if (!"musicdl-share".equals(format))
+                throw new InvalidPlaylist("这不是 musicdl 分享歌单。请从「分享歌单」重新导出。");
+            if (version != 1) throw new InvalidPlaylist("不支持这个歌单版本，请用同版或新版 musicdl 打开。");
+            if (parsed.isEmpty()) throw new InvalidPlaylist("文件里没有可导入的歌曲。");
+            SharedPlaylist result = new SharedPlaylist(name.isEmpty() ? "导入歌单" : name);
             result.songs.addAll(parsed);
+            result.skipped = skipped;
+            result.repaired = repaired;
             return result;
+        } catch (InvalidPlaylist error) {
+            throw error;
+        } catch (IOException | IllegalStateException error) {
+            throw new InvalidPlaylist("歌单内容不完整或格式损坏，请让对方重新导出并发送原文件。");
         }
     }
 
-    private static Song readSong(android.util.JsonReader json) throws IOException {
-        String title = "", artist = "", key = "", label = "";
-        int seconds = 0;
-        java.util.Set<String> fields = new java.util.HashSet<>();
+    private static String withoutTrailingCommas(String input) {
+        StringBuilder out = new StringBuilder(input.length());
+        boolean quoted = false, escaped = false;
+        for (int i = 0; i < input.length(); i++) {
+            char ch = input.charAt(i);
+            if (!quoted && ch == ',') {
+                int j = i + 1;
+                while (j < input.length() && " \t\r\n".indexOf(input.charAt(j)) >= 0) j++;
+                if (j < input.length() && (input.charAt(j) == ']' || input.charAt(j) == '}')) continue;
+            }
+            out.append(ch);
+            if (quoted && escaped) { escaped = false; continue; }
+            if (quoted && ch == '\\') escaped = true;
+            else if (ch == '"') quoted = !quoted;
+        }
+        return out.toString();
+    }
+
+    private static String scalar(android.util.JsonReader json) throws IOException {
+        android.util.JsonToken type = json.peek();
+        if (type == android.util.JsonToken.STRING || type == android.util.JsonToken.NUMBER) return json.nextString();
+        skipValue(json, 0);
+        return "";
+    }
+
+    private static void skipValue(android.util.JsonReader json, int depth) throws IOException {
+        if (depth >= 24) throw new InvalidPlaylist("文件里的数据层级太深，无法安全读取。");
+        switch (json.peek()) {
+            case BEGIN_ARRAY:
+                json.beginArray();
+                while (json.hasNext()) skipValue(json, depth + 1);
+                json.endArray();
+                break;
+            case BEGIN_OBJECT:
+                json.beginObject();
+                while (json.hasNext()) { json.nextName(); skipValue(json, depth + 1); }
+                json.endObject();
+                break;
+            default: json.skipValue();
+        }
+    }
+
+    private static int number(String value) {
+        try { return Integer.parseInt(value.trim()); }
+        catch (NumberFormatException error) { return 0; }
+    }
+
+    private static String[] readFields(android.util.JsonReader json) throws IOException {
+        if (json.peek() != android.util.JsonToken.BEGIN_OBJECT) { skipValue(json, 0); return null; }
+        String[] row = {"", "", "", "", ""};
+        int seen = 0;
+        boolean ambiguous = false;
         json.beginObject();
         while (json.hasNext()) {
-            String field = json.nextName();
-            if (!fields.add(field)) throw invalid();
-            switch (field) {
-                case "title": title = json.nextString(); break;
-                case "artist": artist = json.nextString(); break;
-                case "key": key = json.nextString(); break;
-                case "label": label = json.nextString(); break;
-                case "seconds": seconds = json.nextInt(); break;
-                default: throw invalid();
+            int index;
+            switch (json.nextName()) {
+                case "title": index = 0; break;
+                case "artist": index = 1; break;
+                case "key": index = 2; break;
+                case "label": index = 3; break;
+                case "seconds": index = 4; break;
+                default: skipValue(json, 0); continue;
             }
+            String value = scalar(json);
+            if ((seen & (1 << index)) == 0) row[index] = value;
+            else if ((index == 0 || index == 1 || index == 2) && !row[index].equals(value)) ambiguous = true;
+            seen |= 1 << index;
         }
         json.endObject();
-        if (!key.isEmpty() && !validKey(key)) throw invalid();
-        Song song = new Song(title, artist, key, label, seconds);
-        if (song.title.isEmpty() || song.title.contains("://") || song.artist.contains("://")) throw invalid();
-        return song;
+        return ambiguous ? null : row;
     }
-
-    private static IOException invalid() { return new IOException("请选择 musicdl 分享的歌单文件。"); }
 }

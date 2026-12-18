@@ -557,12 +557,16 @@ public class PlaybackService extends Service {
         catch (IllegalStateException ignored) { return 0; }
     }
 
+    void refreshPublishedTitle(String uri) {
+        if (current != null && current.uri.equals(uri)) updateSession();
+    }
+
     private void updateSession() {
         if (current == null) return;
         int playerState = !ready ? PlaybackState.STATE_BUFFERING
             : playing() ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
         if (!ready && player == null) playerState = PlaybackState.STATE_ERROR;
-        session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, current.title)
+        session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE, SongTitles.display(this, current))
             .putString(MediaMetadata.METADATA_KEY_ARTIST, current.subtitle)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, duration()).build());
         session.setPlaybackState(new PlaybackState.Builder().setActions(
@@ -590,7 +594,7 @@ public class PlaybackService extends Service {
 
     private void updateWidget() {
         if (current != null) PlaybackWidget.show(this, new PlaybackWidget.Snapshot(
-            current.title, status, position(), duration(), playing()));
+            SongTitles.display(this, current), status, position(), duration(), playing()));
     }
 
     private PendingIntent action(String name, int code) {
@@ -601,7 +605,7 @@ public class PlaybackService extends Service {
     private Notification notification() {
         PendingIntent open = PendingIntent.getActivity(this, 1, new Intent(this, MainActivity.class)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CHANNEL).setContentTitle(current == null ? "musicdl 音乐" : current.title)
+        return new Notification.Builder(this, CHANNEL).setContentTitle(current == null ? "musicdl 音乐" : SongTitles.display(this, current))
             .setContentText(current == null ? "" : current.subtitle).setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(open).setDeleteIntent(action(CLOSE, 5)).setOnlyAlertOnce(true).setVisibility(Notification.VISIBILITY_PUBLIC)
             .addAction(android.R.drawable.ic_media_previous, "上一首", action(PREVIOUS, 2))

@@ -41,6 +41,8 @@ public final class PlaylistDownloadService extends Service {
         final TransferProgress transfer = new TransferProgress();
         volatile boolean cancel;
         boolean running;
+        boolean resumePending;
+        int restarts;
         String problem = "";
 
         Job(String id, SharedPlaylist list) {
@@ -52,12 +54,13 @@ public final class PlaylistDownloadService extends Service {
 
         String summary() {
             int count = uris.length;
-            if (running) return (cancel ? "正在停止" : "已完成") + " · " + completed + "/" + count
-                + "  " + list.songs.get(index).title;
+            if (running) return (cancel ? "正在停止" : "正在下载") + " · 成功 " + completed + "/" + count
+                + " · 第 " + (index + 1) + "/" + count + " 首  " + list.songs.get(index).title;
             if (!problem.isEmpty()) return problem;
-            return (completed == count ? "下载完成" : cancel ? "已停止" : "部分未完成")
+            if (resumePending) return "上次下载中断 · 已完成 " + completed + "/" + count + " · 点此继续";
+            return (completed == count ? "下载完成" : cancel ? "已停止" : completed == 0 ? "未下载成功" : "部分歌曲未完成")
                 + " · 新下载 " + (completed - reused) + " · 已有 " + reused
-                + (completed == count ? "" : " · 待处理 " + (count - completed));
+                + (completed == count ? "" : " · 未完成 " + (count - completed));
         }
 
         String[] pending() {
@@ -96,7 +99,9 @@ public final class PlaylistDownloadService extends Service {
                 JSONArray reasons = new JSONArray();
                 for (String error : errors) reasons.put(error == null ? "" : error);
                 editor.putString("uris", values.toString()).putInt("reused", reused)
-                    .putString("errors", reasons.toString()).apply();
+                    .putString("errors", reasons.toString()).putBoolean("resume", resumePending)
+                    .putInt("restarts", restarts);
+                if (first) editor.commit(); else editor.apply();
             } catch (Exception ignored) {}
         }
     }
@@ -120,6 +125,8 @@ public final class PlaylistDownloadService extends Service {
                     if (!value.isEmpty()) { job.uris[i] = value; job.completed++; }
                 }
                 job.reused = Math.min(job.completed, p.getInt("reused", 0));
+                job.resumePending = p.getBoolean("resume", false) && job.completed < job.uris.length;
+                job.restarts = p.getInt("restarts", 0);
                 current = job;
             } catch (Exception ignored) {}
         }
@@ -133,16 +140,27 @@ public final class PlaylistDownloadService extends Service {
         job.cancel = false;
         job.transfer.stage("正在准备…");
         job.running = true;
+        job.resumePending = true;
+        job.restarts = 0;
+        java.util.Arrays.fill(job.errors, null);
         job.problem = "";
         try {
-            context.startForegroundService(new Intent(context, PlaylistDownloadService.class));
             job.checkpoint(context, true);
+            context.startForegroundService(new Intent(context, PlaylistDownloadService.class));
             return true;
         } catch (RuntimeException error) {
             job.running = false;
+            job.resumePending = false;
+            job.checkpoint(context, false);
             job.problem = "无法开始下载，请重试";
             return false;
         }
+    }
+
+    static void requestStop(Context context, Job job) {
+        job.cancel = true;
+        job.resumePending = false;
+        job.checkpoint(context, false);
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -154,35 +172,54 @@ public final class PlaylistDownloadService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && DownloadSupport.STOP.equals(intent.getAction())) {
-            if (active != null) active.cancel = true;
+            if (active != null) requestStop(this, active);
             else stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (active != null) return START_NOT_STICKY;
+        if (active != null) return START_STICKY;
         active = get(this);
-        if (active == null || !active.running) { stopSelf(); return START_NOT_STICKY; }
-        startForeground(NOTIFICATION, notification());
+        if (active == null || (!active.running && (!active.resumePending || active.restarts >= 2))) {
+            active = null;
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        final boolean recovering = !active.running;
+        if (recovering) {
+            active.running = true;
+            active.cancel = false;
+            active.restarts++;
+            active.transfer.stage("正在恢复后台下载…");
+        }
+        try {
+            startForeground(NOTIFICATION, notification());
+        } catch (RuntimeException denied) {
+            active.problem = "系统暂停了后台下载，请打开软件后重试未完成项";
+            finishJob();
+            return START_NOT_STICKY;
+        }
+        if (recovering) active.checkpoint(this, false);
+        support.awake();
         main.postDelayed(tick, 1000);
         Job job = active;
         worker.execute(() -> {
             try {
                 SharedSongResolver resolver = new SharedSongResolver(this, () -> job.cancel, job.transfer);
-                main.post(() -> next(job, resolver, 0));
+                main.post(() -> next(job, resolver, 0, recovering));
             } catch (Exception e) {
                 main.post(() -> { if (active == job) { job.problem = "音源初始化失败"; finishJob(); } });
             }
         });
-        return START_NOT_STICKY;
+        return START_STICKY;
     }
 
     private Notification notification() {
         return support.progress(active.list.name, active.summary() + "\n" + active.transfer.read().label,
-            active.uris.length, active.completed);
+            active.uris.length, active.index);
     }
 
-    private void next(Job job, SharedSongResolver resolver, int from) {
+    private void next(Job job, SharedSongResolver resolver, int from, boolean recovering) {
         if (active != job) return;
-        while (from < job.uris.length && job.uris[from] != null) from++;
+        while (from < job.uris.length && (job.uris[from] != null || (recovering && job.errors[from] != null))) from++;
         if (job.cancel || from == job.uris.length || PlaylistLibrary.get(this).find(job.id) == null) {
             finishJob();
             return;
@@ -196,18 +233,20 @@ public final class PlaylistDownloadService extends Service {
                 PlaybackService.Item saved = resolveWithRetry(job, resolver, i);
                 main.post(() -> {
                     if (active != job) return;
+                    job.restarts = 0;
                     job.record(this, i, saved, resolver.reused);
-                    next(job, resolver, i + 1);
+                    next(job, resolver, i + 1, recovering);
                 });
             } catch (Exception error) {
                 String reason = DownloadSupport.reason(error);
                 main.post(() -> {
                     if (active != job) return;
                     if (!job.cancel) {
+                        job.restarts = 0;
                         job.errors[i] = reason;
                         job.checkpoint(this, false);
                     }
-                    next(job, resolver, i + 1);
+                    next(job, resolver, i + 1, recovering);
                 });
             }
         });
@@ -230,6 +269,8 @@ public final class PlaylistDownloadService extends Service {
         main.removeCallbacks(tick);
         if (active != null) {
             active.running = false;
+            active.resumePending = false;
+            active.checkpoint(this, false);
             support.done(active.list.name, active.summary());
             active = null;
         }
@@ -237,7 +278,10 @@ public final class PlaylistDownloadService extends Service {
     }
 
     @Override public void onTimeout(int startId, int type) {
-        if (active != null) active.cancel = true;
+        if (active != null) {
+            active.cancel = true;
+            active.problem = "系统已暂停后台下载，点此重试未完成项";
+        }
         finishJob();
     }
 

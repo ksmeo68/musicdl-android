@@ -1112,7 +1112,7 @@ public class MainActivity extends Activity {
         quick.addView(button("最近播放", false, () -> showPersonal(false)), weighted(1));
         quick.addView(button("播放队列", false, this::showQueue), weighted(1));
         body.addView(quick);
-        body.addView(button("导入分享歌单", false, this::importPlaylist), new LinearLayout.LayoutParams(-1, -2));
+        body.addView(button("导入分享歌单", false, this::showPlaylistImportOptions), new LinearLayout.LayoutParams(-1, -2));
         showSharedStatus();
         if (playlists.all().isEmpty()) {
             TextView empty = hint();
@@ -1168,11 +1168,38 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void importPlaylist() {
+    private void showPlaylistImportOptions() {
+        new AlertDialog.Builder(this).setTitle("导入分享歌单")
+            .setItems(new String[]{"选择文件", "从其他应用选文件", "粘贴歌单内容"}, (d, which) -> {
+                if (which == 2) pasteSharedPlaylist();
+                else pickSharedPlaylist(which == 1 ? Intent.ACTION_GET_CONTENT : Intent.ACTION_OPEN_DOCUMENT);
+            }).setNegativeButton("取消", null).show();
+    }
+
+    private void pickSharedPlaylist(String action) {
         try {
-            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
-                .addCategory(Intent.CATEGORY_OPENABLE), IMPORT_PLAYLIST);
-        } catch (RuntimeException e) { toast("无法打开文件选择器。"); }
+            startActivityForResult(new Intent(action).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_PLAYLIST);
+        } catch (RuntimeException error) {
+            if (Intent.ACTION_OPEN_DOCUMENT.equals(action)) pickSharedPlaylist(Intent.ACTION_GET_CONTENT);
+            else toast("无法打开文件选择器，请将文件保存到「下载」后再试。");
+        }
+    }
+
+    private void pasteSharedPlaylist() {
+        android.widget.EditText input = new android.widget.EditText(this);
+        input.setHint("在此长按粘贴完整的分享歌单内容");
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setMaxLines(6);
+        input.setFilters(new android.text.InputFilter[]{(source, start, end, dest, dstart, dend) ->
+            dest.length() - (dend - dstart) + (end - start) > SharedPlaylist.LIMIT ? "" : null});
+        LinearLayout panel = column();
+        panel.setPadding(dp(20), 0, dp(20), 0);
+        panel.addView(input);
+        new AlertDialog.Builder(this).setTitle("粘贴歌单内容").setView(panel)
+            .setPositiveButton("预览歌单", (d, i) -> readSharedText(input.getText().toString()))
+            .setNegativeButton("取消", null).show();
     }
 
     private void handlePlaylistIntent(Intent intent) {
@@ -1187,26 +1214,67 @@ public class MainActivity extends Activity {
             openPlaylist(job == null ? null : playlists.find(job.id));
         } else if (Intent.ACTION_VIEW.equals(action) || Intent.ACTION_SEND.equals(action)) {
             try {
-                Uri uri = Intent.ACTION_SEND.equals(action) ? intent.getParcelableExtra(Intent.EXTRA_STREAM) : intent.getData();
+                boolean send = Intent.ACTION_SEND.equals(action);
+                Uri uri = send ? intent.getParcelableExtra(Intent.EXTRA_STREAM) : null;
+                if (uri == null) uri = intent.getData();
                 if (uri == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0)
                     uri = intent.getClipData().getItemAt(0).getUri();
-                readSharedPlaylist(uri);
-            } catch (RuntimeException e) { toast("无法打开，请从歌单页导入文件。"); }
+                if (uri != null) {
+                    if (!"content".equals(uri.getScheme()) || checkUriPermission(uri, android.os.Process.myPid(),
+                            android.os.Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+                        showPlaylistImportError("微信或文件管理器没有授权读取。请先保存到「下载」，再在这里选择文件。");
+                    } else {
+                        readSharedPlaylist(uri);
+                    }
+                } else if (send) {
+                    CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                    if (shared == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0)
+                        shared = intent.getClipData().getItemAt(0).getText();
+                    if (shared != null && shared.length() <= SharedPlaylist.LIMIT) readSharedText(shared.toString());
+                    else showPlaylistImportError("没有收到可读取的歌单，请保存到手机后再选择文件。");
+                } else showPlaylistImportError("没有收到可读取的歌单文件。");
+            } catch (RuntimeException error) {
+                showPlaylistImportError("分享应用没有提供可读取的文件，请先保存到手机。");
+            }
         }
     }
 
+    private void readSharedText(String content) {
+        workers.execute(() -> {
+            try {
+                SharedPlaylist list = SharedPlaylist.readText(content);
+                onMain(() -> previewSharedPlaylist(list));
+            } catch (SharedPlaylist.InvalidPlaylist error) {
+                onMain(() -> showPlaylistImportError(error.getMessage()));
+            } catch (java.io.IOException error) {
+                onMain(() -> showPlaylistImportError("无法读取分享的歌单内容。"));
+            }
+        });
+    }
+
     private void readSharedPlaylist(Uri uri) {
-        if (uri == null || !"content".equals(uri.getScheme())) { toast("请选择分享的歌单文件。"); return; }
+        if (uri == null || !"content".equals(uri.getScheme())) {
+            showPlaylistImportError("请选择手机里已保存的分享歌单文件。");
+            return;
+        }
         workers.execute(() -> {
             try (InputStream stream = getContentResolver().openInputStream(uri)) {
                 SharedPlaylist list = SharedPlaylist.read(stream);
                 onMain(() -> previewSharedPlaylist(list));
+            } catch (SharedPlaylist.InvalidPlaylist error) {
+                onMain(() -> showPlaylistImportError(error.getMessage()));
+            } catch (SecurityException error) {
+                onMain(() -> showPlaylistImportError("没有读取这个文件的权限。请先保存到「下载」，再选择文件。"));
             } catch (Exception error) {
-                onMain(() -> new AlertDialog.Builder(this).setTitle("无法导入歌单")
-                    .setMessage("请先把朋友分享的 .musicdl.json 文件保存到手机，再从「歌单」导入。")
-                    .setPositiveButton("选择文件", (d, i) -> importPlaylist()).setNegativeButton("关闭", null).show());
+                onMain(() -> showPlaylistImportError("文件无法打开。请确认微信已下载完整，并从手机存储选择文件。"));
             }
         });
+    }
+
+    private void showPlaylistImportError(String reason) {
+        new AlertDialog.Builder(this).setTitle("歌单未导入").setMessage(reason)
+            .setPositiveButton("选择文件", (d, i) -> pickSharedPlaylist(Intent.ACTION_OPEN_DOCUMENT))
+            .setNegativeButton("关闭", null).show();
     }
 
     private void previewSharedPlaylist(SharedPlaylist list) {
@@ -1217,7 +1285,10 @@ public class MainActivity extends Activity {
         TextView name = text(list.name, 20, INK, true);
         limitText(name, 2);
         header.addView(name);
-        TextView subtitle = text(rows.length + " 首 · 新建歌单并下载完整歌曲，已有文件会复用。部分歌曲可能受音源限制，下载会使用网络流量。", 13, MUTED, false);
+        TextView subtitle = text("已读出 " + rows.length + " 首"
+            + (list.skipped > 0 ? " · 跳过 " + list.skipped + " 条无效曲目" : "")
+            + (list.repaired > 0 ? " · " + list.repaired + " 首需按歌名重新匹配" : "")
+            + "\n点「全部下载」后才会获取音频；已有文件会复用，找不到原版的歌曲可以手动选择。", 13, MUTED, false);
         subtitle.setPadding(0, dp(7), 0, 0);
         header.addView(subtitle);
         android.widget.ArrayAdapter<String> previewRows = new android.widget.ArrayAdapter<String>(
@@ -1266,10 +1337,10 @@ public class MainActivity extends Activity {
             if (openedPlaylist == null) { openPlaylist(playlists.find(job.id)); return; }
             if (job.running) {
                 new AlertDialog.Builder(this).setTitle("停止下载？").setMessage("已加入歌单的歌曲会保留，可稍后继续。")
-                    .setPositiveButton("停止下载", (d, i) -> job.cancel = true).setNegativeButton("继续下载", null).show();
+                    .setPositiveButton("停止下载", (d, i) -> PlaylistDownloadService.requestStop(this, job)).setNegativeButton("继续下载", null).show();
             } else if (job.completed < job.uris.length) {
                 if (SongDownloadService.repairing(job, -1)) { toast("正在补回歌曲，请稍候。"); return; }
-                new AlertDialog.Builder(this).setTitle("未完成 · 点歌曲手动选版本").setItems(job.pending(), (d, which) -> {
+                new AlertDialog.Builder(this).setTitle("下载未完成 · 点歌名换版本").setItems(job.pending(), (d, which) -> {
                     int index = 0;
                     while (index < job.uris.length) {
                         if (job.uris[index] == null && which-- == 0) break;
@@ -1400,21 +1471,37 @@ public class MainActivity extends Activity {
             number.setGravity(Gravity.CENTER);
             number.setContentDescription("第 " + (i + 1) + " 首");
             entry.addView(number, new LinearLayout.LayoutParams(dp(26), -2));
-            LinearLayout name = trackText(song.title, song.subtitle);
+            String displayName = playlistDisplayTitle(playlist, song);
+            LinearLayout name = trackText(displayName, song.subtitle);
             name.setFocusable(true);
             name.setOnClickListener(view -> playLocal(songs, position));
             entry.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-            ImageButton more = iconButton(Shape.MORE, song.title + " 的选项", 21, MUTED,
+            ImageButton more = iconButton(Shape.MORE, displayName + " 的选项", 21, MUTED,
                 () -> playlistSongMenu(playlist, songs, position));
             entry.addView(more, new LinearLayout.LayoutParams(dp(46), dp(48)));
             addResultRow(entry);
         }
     }
 
+    private boolean hidePlaylistPrefixes(PlaylistLibrary.Playlist playlist) {
+        return getSharedPreferences("playlist-display", MODE_PRIVATE).getBoolean(playlist.id, false);
+    }
+
+    private String playlistDisplayTitle(PlaylistLibrary.Playlist playlist, PlaybackService.Item item) {
+        String title = songTitle(item);
+        return hidePlaylistPrefixes(playlist) ? SongTitles.withoutPlaylistPrefix(title) : title;
+    }
+
     private void managePlaylist(PlaylistLibrary.Playlist playlist) {
-        new AlertDialog.Builder(this).setTitle(playlist.name()).setItems(new String[]{"重命名", "删除歌单"}, (dialog, index) -> {
+        boolean hidden = hidePlaylistPrefixes(playlist);
+        String toggle = hidden ? "显示歌名编号" : "隐藏歌名编号";
+        new AlertDialog.Builder(this).setTitle(playlist.name()).setItems(new String[]{"重命名", toggle, "删除歌单"}, (dialog, index) -> {
             if (index == 0) {
                 editPlaylistName(playlist, renamed -> renderPlaylistPage());
+            } else if (index == 1) {
+                getSharedPreferences("playlist-display", MODE_PRIVATE).edit().putBoolean(playlist.id, !hidden).apply();
+                renderPlaylistPage();
+                toast(hidden ? "已恢复显示歌名编号。" : "已隐藏此歌单的歌名编号。");
             } else {
                 new AlertDialog.Builder(this).setTitle("删除「" + playlist.name() + "」？")
                     .setNegativeButton("取消", null).setPositiveButton("删除歌单", (confirm, which) -> {
@@ -1443,9 +1530,11 @@ public class MainActivity extends Activity {
             labels.add("下移一首");
             actions.add(() -> playlists.swapSongs(playlist, item.uri, songs.get(index + 1).uri));
         }
+        labels.add("给歌曲改名");
+        actions.add(() -> editSongTitle(item));
         labels.add("移出歌单");
         actions.add(() -> playlists.removeSong(playlist, item.uri));
-        new AlertDialog.Builder(this).setTitle(item.title).setItems(labels.toArray(new String[0]), (dialog, choice) -> {
+        new AlertDialog.Builder(this).setTitle(playlistDisplayTitle(playlist, item)).setItems(labels.toArray(new String[0]), (dialog, choice) -> {
             actions.get(choice).run();
             renderPlaylistPage();
         }).show();
@@ -1504,7 +1593,7 @@ public class MainActivity extends Activity {
         for (PlaybackService.Item song : source) {
             if (playlist.hasSong(song.uri)) continue;
             options.add(song);
-            names.add(song.title);
+            names.add(songTitle(song));
         }
         if (options.isEmpty()) { toast("这个范围内的歌曲已在歌单中。"); return; }
         Set<PlaybackService.Item> chosen = new LinkedHashSet<>();
@@ -1582,7 +1671,7 @@ public class MainActivity extends Activity {
         results.removeAllViews();
         for (int rowIndex = 0; rowIndex < items.size(); rowIndex++) {
             PlaybackService.Item item = items.get(rowIndex);
-            LinearLayout name = trackText(item.title, item.subtitle);
+            LinearLayout name = trackText(songTitle(item), item.subtitle);
             LinearLayout entry = row();
             if (choosing) {
                 boolean checked = selectedLocal.contains(item.uri);
@@ -1598,9 +1687,9 @@ public class MainActivity extends Activity {
             entry.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
             if (!choosing) {
                 int at = rowIndex;
-                entry.addView(iconButton(Shape.PLAY, "播放 " + item.title, 19, ACCENT,
+                entry.addView(iconButton(Shape.PLAY, "播放 " + songTitle(item), 19, ACCENT,
                     () -> playLocal(items, at)), new LinearLayout.LayoutParams(dp(40), dp(48)));
-                entry.addView(iconButton(Shape.MORE, item.title + " 的选项", 19, MUTED, () -> localOptions(item)),
+                entry.addView(iconButton(Shape.MORE, songTitle(item) + " 的选项", 19, MUTED, () -> localOptions(item)),
                     new LinearLayout.LayoutParams(dp(40), dp(48)));
             }
             entry.setFocusable(true);
@@ -1775,7 +1864,7 @@ public class MainActivity extends Activity {
         boolean ready = item != null && service.canPlay();
         int duration = item == null ? 0 : service.duration();
         int position = item == null ? 0 : service.position();
-        String title = item == null ? "选择一首歌播放" : item.title;
+        String title = item == null ? "选择一首歌播放" : songTitle(item);
         String subtitle = item == null ? "" : item.subtitle;
         String status = item == null ? "" : service.status();
         if (item != null && selected != null && preparedAudio != null && preparedAudio.file == null
@@ -1894,19 +1983,64 @@ public class MainActivity extends Activity {
 
     private void localOptions(PlaybackService.Item item) {
         String liked = listening.liked(item) ? "取消喜欢" : "加入我喜欢";
-        new AlertDialog.Builder(this).setTitle(item.title)
-            .setItems(new String[]{"下一首播放", liked, "加入歌单"}, (d, i) -> {
+        new AlertDialog.Builder(this).setTitle(songTitle(item))
+            .setItems(new String[]{"下一首播放", liked, "加入歌单", "给歌曲改名"}, (d, i) -> {
                 if (i == 0) playNext(item);
                 else if (i == 1) toggleLike(item);
-                else chooseLocalPlaylist(Collections.singletonList(item), false);
+                else if (i == 2) chooseLocalPlaylist(Collections.singletonList(item), false);
+                else editSongTitle(item);
             }).show();
+    }
+
+    private String songTitle(PlaybackService.Item item) {
+        return SongTitles.display(this, item);
+    }
+
+    private void refreshSongTitle(PlaybackService.Item item) {
+        if (page == Page.LIBRARY) renderLocal();
+        else if (page == Page.PLAYLISTS) renderPlaylistPage();
+        if (service != null) service.refreshPublishedTitle(item.uri);
+        refreshPlayer();
+    }
+
+    private void editSongTitle(PlaybackService.Item item) {
+        LinearLayout layout = column();
+        layout.setPadding(dp(22), dp(8), dp(22), 0);
+        EditText field = new EditText(this);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT);
+        field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(SongTitles.MAX_LENGTH)});
+        field.setHint("歌曲显示名");
+        field.setContentDescription("歌曲显示名");
+        field.setText(songTitle(item));
+        layout.addView(field, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("给歌曲改名")
+            .setMessage("仅修改 musicdl 中的显示名，不修改手机文件。")
+            .setView(layout)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("恢复原名", (d, which) -> {
+                SongTitles.save(this, item, "");
+                refreshSongTitle(item);
+            })
+            .setPositiveButton("保存", null).create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String value = field.getText().toString();
+            if (value.trim().isEmpty()) { field.setError("请输入歌曲显示名"); return; }
+            SongTitles.save(this, item, value);
+            dialog.dismiss();
+            refreshSongTitle(item);
+        }));
+        dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        field.requestFocus();
+        field.selectAll();
+        dialog.show();
     }
 
     private void showPersonal(boolean likes) {
         List<PlaybackService.Item> songs = listening.songs(likes);
         if (songs.isEmpty()) { toast(likes ? "在播放页点爱心收藏本地歌曲。" : "还没有本地播放记录。"); return; }
         String[] names = new String[songs.size()];
-        for (int i = 0; i < names.length; i++) names[i] = songs.get(i).title;
+        for (int i = 0; i < names.length; i++) names[i] = songTitle(songs.get(i));
         AlertDialog.Builder menu = new AlertDialog.Builder(this)
             .setTitle((likes ? "我喜欢" : "最近播放") + " · " + names.length)
             .setItems(names, (d, i) -> playLocal(songs, i))
@@ -1931,7 +2065,7 @@ public class MainActivity extends Activity {
         int current = items.indexOf(service.current());
         String[] names = new String[items.size()];
         for (int i = 0; i < names.length; i++)
-            names[i] = (i == current ? "▶  " : (i + 1) + "   ") + items.get(i).title;
+            names[i] = (i == current ? "▶  " : (i + 1) + "   ") + songTitle(items.get(i));
         AlertDialog dialog = new AlertDialog.Builder(this)
             .setTitle("播放队列 · " + items.size() + " 首")
             .setItems(names, (d, i) -> { if (service != null) service.jumpTo(items.get(i)); })
@@ -1942,7 +2076,7 @@ public class MainActivity extends Activity {
             PlaybackService.Item item = items.get(index);
             if (service == null || item == service.current()) { toast("正在播放这首歌"); return true; }
             dialog.dismiss();
-            new AlertDialog.Builder(this).setTitle(item.title).setItems(new String[]{"下一首播放", "从队列移除"},
+            new AlertDialog.Builder(this).setTitle(songTitle(item)).setItems(new String[]{"下一首播放", "从队列移除"},
                 (d, i) -> {
                     if (service == null) return;
                     if (i == 0) playNext(item); else service.dequeue(item);
@@ -2416,7 +2550,7 @@ public class MainActivity extends Activity {
         String heading = volume ? "单曲音量" : "单曲倍速";
         LinearLayout controls = column();
         controls.setPadding(dp(22), dp(6), dp(22), dp(6));
-        TextView title = text(song.title, 14, MUTED, false);
+        TextView title = text(songTitle(song), 14, MUTED, false);
         limitText(title, 2);
         controls.addView(title);
         SeekBar bar = new SeekBar(this);
