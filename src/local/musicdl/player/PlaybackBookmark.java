@@ -15,7 +15,10 @@ final class PlaybackBookmark {
     final List<PlaybackService.Item> items;
     final int index, position, duration;
 
-    PlaybackBookmark(List<PlaybackService.Item> items, int index, int position, int duration) {
+    final String playlistId;
+
+    PlaybackBookmark(List<PlaybackService.Item> items, int index, int position, int duration, String playlistId) {
+        this.playlistId = playlistId;
         this.items = items;
         this.index = index;
         this.position = Math.max(0, position);
@@ -40,14 +43,14 @@ final class PlaybackBookmark {
             }
             int index = p.getInt("index", -1);
             if (index >= 0 && index < items.size())
-                return new PlaybackBookmark(items, index, p.getInt("position", 0), p.getInt("duration", 0));
+                return new PlaybackBookmark(items, index, p.getInt("position", 0), p.getInt("duration", 0), p.getString("playlist", ""));
         } catch (JSONException | RuntimeException ignored) {}
-        return new PlaybackBookmark(Collections.emptyList(), -1, 0, 0);
+        return new PlaybackBookmark(Collections.emptyList(), -1, 0, 0, "");
     }
 
     static void clear(Context context) { prefs(context).edit().clear().apply(); }
 
-    static void save(Context context, List<PlaybackService.Item> items, int index, int position, int duration) {
+    static void save(Context context, List<PlaybackService.Item> items, int index, int position, int duration, String playlistId) {
         if (index < 0 || index >= items.size()) return;
         try {
             JSONArray saved = new JSONArray();
@@ -56,7 +59,7 @@ final class PlaybackBookmark {
                 saved.put(new JSONObject().put("uri", item.uri).put("title", item.title)
                     .put("subtitle", item.subtitle).put("speed", item.speedKey));
             }
-            prefs(context).edit().putString("items", saved.toString()).putInt("index", index)
+            prefs(context).edit().putString("items", saved.toString()).putInt("index", index).putString("playlist", playlistId)
                 .putInt("position", position).putInt("duration", duration).apply();
         } catch (JSONException ignored) {}
     }

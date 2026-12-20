@@ -68,6 +68,8 @@ public class PlaybackService extends Service {
     private android.media.audiofx.LoudnessEnhancer boost;
     private float appliedSpeed = 1f;
     private List<Item> queue = Collections.emptyList();
+    private String playlistId = "";
+    String playlistId() { return playlistId; }
     private final PlaybackOrder order = new PlaybackOrder();
     private Item current;
     private boolean ready;
@@ -210,6 +212,7 @@ public class PlaybackService extends Service {
             PlaybackWidget.show(this, new PlaybackWidget.Snapshot("", "轻点歌名，选择本地音乐", 0, 0, false));
             return;
         }
+        playlistId = saved.playlistId;
         queue = new ArrayList<>(saved.items);
         order.reset(queue.size(), saved.index);
         int index = saved.index;
@@ -246,7 +249,12 @@ public class PlaybackService extends Service {
     }
 
     void playLocal(List<Item> items, int index) {
+        playFrom(items, index, "");
+    }
+
+    void playFrom(List<Item> items, int index, String origin) {
         if (index < 0 || index >= items.size()) return;
+        playlistId = origin;
         queue = new ArrayList<>(items);
         order.reset(queue.size(), index);
         startItem(queue.get(index), null);
@@ -302,6 +310,7 @@ public class PlaybackService extends Service {
 
     void playPreview(MusicSources.Track track, PreviewAudio audio, String subtitle) {
         checkpoint();
+        playlistId = "";
         queue = Collections.emptyList();
         order.reset(0, -1);
         startItem(new Item("", track.title, subtitle, track.key()), audio);
@@ -584,7 +593,7 @@ public class PlaybackService extends Service {
         if (!ready || current == null || queue.isEmpty() || initialPosition > 0) return;
         int at = "播放结束".equals(status) ? 0 : position();
         if (bookmarkDirty) {
-            PlaybackBookmark.save(this, queue, queue.indexOf(current), at, duration());
+            PlaybackBookmark.save(this, queue, queue.indexOf(current), at, duration(), playlistId);
             bookmarkDirty = false;
         } else {
             PlaybackBookmark.updatePosition(this, at, duration());

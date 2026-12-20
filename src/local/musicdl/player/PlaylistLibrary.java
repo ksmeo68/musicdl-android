@@ -35,6 +35,14 @@ final class PlaylistLibrary {
         String name() { return name; }
         int size() { return songs.size(); }
         boolean hasSong(String uri) { return songs.containsKey(uri); }
+        int numberOf(String uri) {
+            int position = 0;
+            for (String key : songs.keySet()) {
+                position++;
+                if (key.equals(uri)) return position;
+            }
+            return 0;
+        }
         List<PlaybackService.Item> songs() { return new ArrayList<>(songs.values()); }
     }
 

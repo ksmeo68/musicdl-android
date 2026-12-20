@@ -144,6 +144,7 @@ public class MainActivity extends Activity {
     private LinearLayout brandBar;
     private LinearLayout browseContent;
     private LinearLayout searchFeedback;
+    private LinearLayout recentTerms;
     private LinearLayout selectionDock;
     private TextView previewFeedback;
     private LinearLayout navigation;
@@ -595,7 +596,9 @@ public class MainActivity extends Activity {
                 results.addView(button("允许读取本地音乐", true, this::askPermission));
             }
         } else {
-            body.addView(pageTitle("搜歌"));
+            LinearLayout heading = row();
+            heading.addView(pageTitle("搜歌"), weighted(1));
+            body.addView(heading);
             LinearLayout entry = row();
             GradientDrawable fieldBackground = round(Color.WHITE, 16);
             fieldBackground.setStroke(dp(1), RULE);
@@ -603,6 +606,8 @@ public class MainActivity extends Activity {
             entry.setPadding(dp(5), dp(4), dp(5), dp(4));
             entry.addView(glyph(Shape.SEARCH, 19, MUTED), new LinearLayout.LayoutParams(dp(33), dp(44)));
             EditText keywords = new EditText(this);
+            LinearLayout recent = recentTerms = column();
+            heading.addView(button("搜索历史", false, () -> showSearchHistory(keywords, recent)));
             keywords.setSingleLine(true);
             keywords.setText(query);
             keywords.setHint("歌名、歌手或链接");
@@ -637,6 +642,8 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams sourceMargin = new LinearLayout.LayoutParams(-1, -2);
             sourceMargin.topMargin = dp(9);
             body.addView(sources, sourceMargin);
+            body.addView(recent);
+            recentSearches(keywords, recent);
             note = hint();
             note.setPadding(0, dp(4), 0, dp(4));
             limitText(note, 3);
@@ -783,12 +790,91 @@ public class MainActivity extends Activity {
             .setPositiveButton("完成", null).show();
     }
 
+    private void repeatSearch(EditText keywords, String term) {
+        keywords.setText(term);
+        keywords.setSelection(term.length());
+        keywords.clearFocus();
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(keywords.getWindowToken(), 0);
+        contentScroll.scrollTo(0, 0);
+        search(term);
+    }
+
+    private void recentSearches(EditText keywords, LinearLayout recent) {
+        recent.removeAllViews();
+        if (!query.isEmpty()) return;
+        List<String> terms = SearchHistory.read(this);
+        if (terms.isEmpty()) return;
+        android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(this);
+        strip.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = row();
+        chips.setPadding(0, dp(8), 0, 0);
+        chips.addView(text("最近  ", 13, MUTED, false));
+        for (String term : terms.subList(0, Math.min(6, terms.size()))) {
+            Button chip = button(term, false, () -> repeatSearch(keywords, term));
+            chip.setMaxWidth(dp(150));
+            limitText(chip, 1);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+            lp.rightMargin = dp(6);
+            chips.addView(chip, lp);
+        }
+        strip.addView(chips);
+        recent.addView(strip);
+    }
+
+    private void showSearchHistory(EditText keywords, LinearLayout recent) {
+        List<String> terms = SearchHistory.read(this);
+        if (terms.isEmpty()) { toast("暂无搜索历史"); return; }
+        LinearLayout list = column();
+        list.setPadding(dp(16), dp(6), dp(12), 0);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(list);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("搜索历史")
+            .setView(scroll).setNegativeButton("关闭", null).setNeutralButton("清空历史", null).create();
+        for (String term : new ArrayList<>(terms)) {
+            LinearLayout line = row();
+            TextView name = text(term, 16, INK, false);
+            limitText(name, 2);
+            name.setPadding(dp(10), dp(10), dp(6), dp(10));
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            name.setMinHeight(dp(48));
+            name.setBackground(touchBackground(Color.TRANSPARENT, 10));
+            name.setOnClickListener(v -> {
+                dialog.dismiss();
+                repeatSearch(keywords, term);
+            });
+            line.addView(name, weighted(1));
+            Button remove = button("×", false, () -> {
+                terms.remove(term);
+                SearchHistory.save(this, terms);
+                list.removeView(line);
+                recentSearches(keywords, recent);
+                if (terms.isEmpty()) dialog.dismiss();
+            });
+            remove.setTextSize(20);
+            remove.setContentDescription("删除搜索记录 " + term);
+            remove.setBackground(touchBackground(Color.TRANSPARENT, 10));
+            line.addView(remove, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            list.addView(line);
+        }
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v ->
+            new AlertDialog.Builder(this).setTitle("清空搜索历史？")
+                .setMessage("仅删除本机的搜索记录，已下载的歌曲和歌单会保留。")
+                .setNegativeButton("取消", null).setPositiveButton("确认清空", (d, i) -> {
+                    SearchHistory.save(this, Collections.emptyList());
+                    recentSearches(keywords, recent);
+                    dialog.dismiss();
+                }).show());
+    }
+
     private void search(String text) {
         if (text.isEmpty() || (enabled.isEmpty() && extraEnabled.isEmpty())) {
             note.setText(text.isEmpty() ? "请输入歌名或 B 站链接。" : "至少选择一个搜索来源。");
             return;
         }
         if (text.length() > 330) { note.setText("链接或关键词太长。"); return; }
+        SearchHistory.remember(this, text);
+        recentTerms.removeAllViews();
         query = text;
         int id = ++searchRequest;
         tracks.clear();
@@ -1750,7 +1836,7 @@ public class MainActivity extends Activity {
         Button playAll = button("播放歌单", true, () -> {
             int start = service != null && service.mode() == PlaybackOrder.Mode.SHUFFLE
                 ? ThreadLocalRandom.current().nextInt(songs.size()) : 0;
-            playLocal(songs, start);
+            playFrom(songs, start, playlist.id);
         });
         playAll.setEnabled(!songs.isEmpty());
         playAll.setAlpha(songs.isEmpty() ? .45f : 1f);
@@ -1775,7 +1861,7 @@ public class MainActivity extends Activity {
             String displayName = playlistDisplayTitle(playlist, song);
             LinearLayout name = trackText(displayName, song.subtitle);
             name.setFocusable(true);
-            name.setOnClickListener(view -> playLocal(songs, position));
+            name.setOnClickListener(view -> playFrom(songs, position, playlist.id));
             entry.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
             ImageButton more = iconButton(Shape.MORE, displayName + " 的选项", 21, MUTED,
                 () -> playlistSongMenu(playlist, songs, position));
@@ -2007,10 +2093,14 @@ public class MainActivity extends Activity {
     }
 
     private void playLocal(List<PlaybackService.Item> items, int position) {
+        playFrom(items, position, "");
+    }
+
+    private void playFrom(List<PlaybackService.Item> items, int position, String playlistId) {
         if (service == null) { toast("播放器正在启动，请重试。"); return; }
         previewRequest++;
         startService(new Intent(this, PlaybackService.class));
-        service.playLocal(items, position);
+        service.playFrom(items, position, playlistId);
         refreshPlayer();
     }
 
@@ -2174,7 +2264,14 @@ public class MainActivity extends Activity {
             previewHint = status;
             if (page == Page.SEARCH) renderSearch();
         }
-        changeText(nowTitle, title);
+        String miniTitle = title;
+        if (available && !service.playlistId().isEmpty()) {
+            PlaylistLibrary.Playlist origin = playlists.find(service.playlistId());
+            int number = origin == null ? 0 : origin.numberOf(item.uri);
+            String clean = SongTitles.withoutPlaylistPrefix(title);
+            miniTitle = number > 0 ? number + " · " + clean : clean;
+        }
+        changeText(nowTitle, miniTitle);
         changeText(playerTitle, title);
         changeText(nowHint, status.isEmpty() ? subtitle : status);
         changeText(playerSubtitle, status.isEmpty() ? subtitle : status);

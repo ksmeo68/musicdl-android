@@ -261,6 +261,80 @@ public final class DownloadCheck extends Instrumentation {
         capture = "true".equals(args.getString("capture"));
         start();
     }
+    private void history(Activity a, Bundle results) throws Exception {
+        Class<?> history = type("SearchHistory");
+        ui(() -> {
+            call(history,"save",context,Collections.emptyList());
+            for (int i = 0; i < 32; i++) call(history,"remember",context,"记录"+i);
+            call(history,"remember",context,"  Test DJ  ");
+            call(history,"remember",context,"test dj");
+            call(history,"remember",context,"https://example.org/?token=private");
+            List<?> terms = (List<?>)call(history,"read",context);
+            check(terms.size()==30 && terms.get(0).equals("test dj") && terms.get(1).equals("记录31"),"history ordering");
+            call(a,"show",field(a,"page"));
+            check(find("test dj").isShown(),"recent chip");
+            return find("搜索历史").performClick();
+        });
+        waitForIdleSync();
+        ui(() -> find("删除搜索记录 记录31").performClick());
+        check(!((List<?>)call(history,"read",context)).contains("记录31"),"history removal");
+        ui(() -> {
+            Set enabled = (Set)field(a,"enabled"), extra = (Set)field(a,"extraEnabled");
+            Set old = new HashSet(enabled), prior = new HashSet(extra);
+            enabled.clear();
+            extra.clear();
+            try { return find("记录17").performClick(); }
+            finally { enabled.addAll(old); extra.addAll(prior); }
+        });
+        waitForIdleSync();
+        ui(() -> {
+            check(((EditText)find("歌名、歌手或版本")).getText().toString().equals("记录17"),"repeat search");
+            return find("搜索历史").performClick();
+        });
+        waitForIdleSync();
+        ui(() -> find("清空历史").performClick());
+        waitForIdleSync();
+        ui(() -> find("确认清空").performClick());
+        waitForIdleSync();
+        check(((List<?>)call(history,"read",context)).isEmpty(),"history clear");
+        results.putString("history","PASS: local persistence, cap, dedup, URL exclusion, reuse, delete and clear");
+    }
+
+    private void numbering(Activity a, Object library, Object playlist, Object other, List<?> songs, Bundle results) throws Exception {
+        Class<?> titles = type("SongTitles"), bookmark = type("PlaybackBookmark");
+        Object player = field(a,"service");
+        Object song = songs.get(1);
+        String before = (String)field(songs.get(0),"uri"), current = (String)field(song,"uri");
+        String id = (String)field(playlist,"id");
+        ui(() -> {
+            call(titles,"save",context,song,"09 - 静音测试");
+            call(a,"openPlaylist",playlist);
+            return ((View)find("09 - 静音测试").getParent()).performClick();
+        });
+        until(() -> (boolean)call(player,"canPlay"),"playlist playback");
+        TextView mini = (TextView)field(a,"nowTitle");
+        until(() -> mini.getText().toString().equals("2 · 静音测试"),"initial numbering: "+mini.getText());
+        ui(() -> {
+            call(player,"checkpoint");
+            check(field(call(bookmark,"read",context),"playlistId").equals(id),"playlist origin lost");
+            call(library,"swapSongs",playlist,before,current);
+            call(a,"openPlaylist",other);
+            return call(a,"refreshPlayer");
+        });
+        check(ui(() -> mini.getText().toString().equals("1 · 静音测试")),"reorder or source playlist");
+        ui(() -> {
+            call(library,"swapSongs",playlist,before,current);
+            call(library,"removeSong",playlist,before);
+            return call(a,"refreshPlayer");
+        });
+        check(ui(() -> mini.getText().toString().equals("1 · 静音测试")),"delete previous");
+        ui(() -> call(library,"removeSong",playlist,current));
+        until(() -> mini.getText().toString().equals("静音测试"),"stale number");
+        ui(() -> call(a,"playLocal",songs,1));
+        until(() -> mini.getText().toString().equals("09 - 静音测试"),"ordinary local title");
+        results.putString("numbering","PASS: source playlist, restore metadata, swap, deletion, local title");
+    }
+
     @Override public void onStart() {
         Bundle result = new Bundle();
         try (ServerSocket server = new ServerSocket()) {
@@ -282,6 +356,7 @@ public final class DownloadCheck extends Instrumentation {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             Activity activity = startActivitySync(launch);
             until(() -> field(activity,"service")!=null,"service");
+            history(activity,result);
             String prefix = "T"+System.currentTimeMillis();
             Object library = field(activity,"playlists");
             Object first = ui(() -> call(library,"create",prefix,Collections.emptyList()));
@@ -417,6 +492,7 @@ public final class DownloadCheck extends Instrumentation {
             result.putString("repair","PASS: restored previous position, cleared failure");
             volume(activity,songs,result);
             fineTune(activity,songs,result);
+            numbering(activity,library,first,second,songs,result);
             finish(-1,result);
         } catch(Throwable e) {
             result.putString("error",android.util.Log.getStackTraceString(e));
