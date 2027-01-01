@@ -20,7 +20,8 @@ final class MixPanel {
     private final PackageManager pm;
     private final LinearLayout box;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Button target, start, setup;
+    private final Button target, start, setup, floating, source;
+    private final TextView detail;
     private final TextView state, level;
     private final ProgressBar mic, music;
     private String label = "";
@@ -36,9 +37,18 @@ final class MixPanel {
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * activity.getResources().getDisplayMetrics().density);
         box.setPadding(pad, pad / 2, pad, pad / 2);
-        note("请戴耳机。先播放音乐、开启混音，再进入语音或游戏开麦。对方会听到你的原声和本播放器的声音。", false);
+        note("请先选接收应用、开混音，再进入语音。建议戴耳机，避免回声。", false);
         target = button("选择应用", this::choose);
         resolve();
+        source = button("声音来源", () -> new AlertDialog.Builder(activity).setTitle("选择发送内容")
+                .setItems(MixMode.LABELS, (d, i) -> {
+                    if (i == MixMode.ALL) new AlertDialog.Builder(activity).setTitle("发送全部可用声音？")
+                            .setMessage(MixMode.DETAILS[i]).setNegativeButton("取消",null)
+                            .setPositiveButton("确认",(v,which)->mix.chooseMode(i)).show();
+                    else mix.chooseMode(i);
+                }).show());
+        detail = note("", false);
+        floating = button("显示悬浮窗", this::toggleWindow);
         level = note("", true);
         SeekBar slider = new SeekBar(activity);
         slider.setMax(100);
@@ -61,13 +71,26 @@ final class MixPanel {
         setup = button("设置权限", this::setup);
         start = button("开启混音", () -> {
             if (mix.active()) mix.stop("");
-            else if (!player.playing()) toast("请先播放一首歌");
+            else if (Build.VERSION.SDK_INT < 33) toast("需要 Android 13 及以上");
             else if (uid < 0) choose();
             else if (!authorized() || !mix.allowed()) setup();
-            else mix.start(label, uid);
+            else mix.startSelected();
             refresh();
         });
-        note("实验功能 · 麦克风仅实时混音，不保存录音。暂停音乐仍传人声。停止混音会暂停播放，最长开启 2 小时。", false);
+        note("仅在本机实时混音，不保存录音。暂停音乐或离开通话仍会传人声，请主动停止。最长 2 小时。", false);
+    }
+
+    private void toggleWindow() {
+        if (mix.floating.visible()) { mix.floating.hide(); return; }
+        if (!Settings.canDrawOverlays(activity)) {
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + activity.getPackageName())));
+                toast("请允许 musicdl 音乐显示悬浮窗，再返回点「显示悬浮窗」。");
+            } catch (RuntimeException e) { toast("请在系统设置中开启 musicdl 音乐的悬浮窗权限。"); }
+            return;
+        }
+        mix.floating.show();
     }
 
     private void toast(String s) { Toast.makeText(activity, s, Toast.LENGTH_LONG).show(); }
@@ -178,6 +201,9 @@ final class MixPanel {
         boolean active = mix.active();
         boolean ready = authorized() && mix.allowed();
         target.setEnabled(!active);
+        floating.setText(mix.floating.visible() ? "隐藏悬浮窗" : Settings.canDrawOverlays(activity) ? "显示悬浮窗" : "允许悬浮窗");
+        source.setText("声音来源  ·  " + MixMode.LABELS[mix.mode]);
+        detail.setText(MixMode.DETAILS[mix.mode]);
         start.setText(active ? "停止混音" : "开启混音");
         start.setVisibility(active || ready ? View.VISIBLE : View.GONE);
         setup.setVisibility(active || ready ? View.GONE : View.VISIBLE);

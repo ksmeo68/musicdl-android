@@ -4,6 +4,7 @@ import android.content.Context;
 import android.media.*;
 import java.lang.reflect.Method;
 
+
 /**
  * Only loaded inside the user-authorized Shizuku service. The OS still checks
  * MODIFY_AUDIO_ROUTING. Unsupported ROMs fail closed, with no speaker fallback.
@@ -13,7 +14,8 @@ final class MixRoute implements AutoCloseable {
     private static final int RATE = 48000, PCM = AudioFormat.ENCODING_PCM_16BIT;
     private final Context shell;
     private final AudioManager manager;
-    private Object policy;
+    private Object policy, tapPolicy;
+    private int mode = -1;
     private AudioRecord mic, music;
     private AudioTrack feed;
     String stage = "音频策略";
@@ -39,13 +41,29 @@ final class MixRoute implements AutoCloseable {
         return new AudioFormat.Builder().setSampleRate(RATE).setChannelMask(mask).setEncoding(PCM).build();
     }
 
-    private static Object mix(int uid, boolean input) throws Exception {
+    private static Object mix(int uid, boolean input, int mode) throws Exception {
         Class<?> rule = type("AudioMixingRule"), builder = type("AudioMixingRule$Builder");
         Object spec = builder.getConstructor().newInstance();
         int role = rule.getField(input ? "MIX_ROLE_INJECTOR" : "MIX_ROLE_PLAYERS").getInt(null);
         builder.getMethod("setTargetMixRole", int.class).invoke(spec, role);
-        builder.getMethod("addMixRule", int.class, Object.class)
-                .invoke(spec, rule.getField("RULE_MATCH_UID").getInt(null), Integer.valueOf(uid));
+        Method add = builder.getMethod("addMixRule", int.class, Object.class);
+        if (input || mode == MixMode.PLAYER) {
+            add.invoke(spec, rule.getField("RULE_MATCH_UID").getInt(null), Integer.valueOf(uid));
+        } else {
+            // Explicit playback usages. Never tap the virtual microphone itself.
+            int usage = rule.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null);
+            int[] common = {AudioAttributes.USAGE_UNKNOWN, AudioAttributes.USAGE_MEDIA,
+                    AudioAttributes.USAGE_GAME, AudioAttributes.USAGE_ALARM, AudioAttributes.USAGE_NOTIFICATION,
+                    AudioAttributes.USAGE_NOTIFICATION_EVENT, AudioAttributes.USAGE_NOTIFICATION_RINGTONE,
+                    AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE, AudioAttributes.USAGE_ASSISTANCE_SONIFICATION,
+                    AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY, AudioAttributes.USAGE_ASSISTANT};
+            for (int u : common) add.invoke(spec, usage, new AudioAttributes.Builder().setUsage(u).build());
+            if (mode == MixMode.ALL) {
+                for (int u : new int[]{AudioAttributes.USAGE_VOICE_COMMUNICATION,
+                        AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING})
+                    add.invoke(spec, usage, new AudioAttributes.Builder().setUsage(u).build());
+            }
+        }
         Class<?> mix = type("AudioMix"), mb = type("AudioMix$Builder");
         Object b = mb.getConstructor(rule).newInstance(builder.getMethod("build").invoke(spec));
         int flags = mix.getField("ROUTE_FLAG_LOOP_BACK").getInt(null);
@@ -66,23 +84,58 @@ final class MixRoute implements AutoCloseable {
         mic.startRecording();
         readVoice();
         stage = "应用音频路由";
-        Object source = mix(owner, false), destination = mix(target, true);
-        Class<?> pb = type("AudioPolicy$Builder"), ap = type("AudioPolicy"), am = type("AudioMix");
+        Object destination = mix(target, true, MixMode.PLAYER);
+        policy = register(destination);
+        stage = "目标应用麦克风";
+        // AudioPolicy's factory methods fall back to the process application. In a
+        // Shizuku UserService this is not the context that registered the policy.
+        AudioTrack.Builder stream = new AudioTrack.Builder().setAudioFormat(format(AudioFormat.CHANNEL_OUT_STEREO))
+                .setBufferSizeInBytes(Math.max(7680, AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, PCM)))
+                .setAudioAttributes(attributes(destination, true));
+        AudioTrack.Builder.class.getMethod("setContext", Context.class).invoke(stream, shell);
+        feed = stream.build();
+        feed.play();
+    }
+
+    private static AudioAttributes attributes(Object mix, boolean inject) throws Exception {
+        String address = (String)type("AudioMix").getMethod("getRegistration").invoke(mix);
+        if (address == null || address.isEmpty()) throw new IllegalStateException("Unregistered mix");
+        AudioAttributes.Builder attrs = new AudioAttributes.Builder();
+        if (inject) attrs.setUsage(AudioAttributes.class.getField("USAGE_VIRTUAL_SOURCE").getInt(null));
+        else AudioAttributes.Builder.class.getMethod("setInternalCapturePreset", int.class)
+                .invoke(attrs, MediaRecorder.AudioSource.REMOTE_SUBMIX);
+        AudioAttributes.Builder.class.getMethod("addTag", String.class)
+                .invoke(attrs, address.startsWith("addr=") ? address : "addr=" + address);
+        return attrs.build();
+    }
+
+    private Object register(Object mix) throws Exception {
+        Class<?> pb = type("AudioPolicy$Builder"), ap = type("AudioPolicy");
         Object b = pb.getConstructor(Context.class).newInstance(shell);
-        Method add = pb.getMethod("addMix", am);
-        add.invoke(b, source);
-        add.invoke(b, destination);
+        pb.getMethod("addMix", type("AudioMix")).invoke(b, mix);
         Object candidate = pb.getMethod("build").invoke(b);
         int result = (int)AudioManager.class.getMethod("registerAudioPolicy", ap).invoke(manager, candidate);
         if (result != 0) throw new IllegalStateException("register " + result);
-        policy = candidate;
-        stage = "播放器音频输入";
-        music = (AudioRecord)ap.getMethod("createAudioRecordSink", am).invoke(policy, source);
+        return candidate;
+    }
+
+    // Changing the playback tap leaves the live mic and the destination's recording session intact.
+    void select(int owner, int requested) throws Exception {
+        if (mode == requested) return;
+        stage = "切换声音来源";
+        releaseTap();
+        Object source = mix(owner, false, requested);
+        tapPolicy = register(source);
+        stage = "播放声音采集";
+        AudioRecord.Builder tap = new AudioRecord.Builder().setContext(shell)
+                .setAudioFormat(format(AudioFormat.CHANNEL_IN_STEREO))
+                .setBufferSizeInBytes(Math.max(7680, AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_STEREO, PCM)));
+        AudioRecord.Builder.class.getMethod("setAudioAttributes", AudioAttributes.class)
+                .invoke(tap, attributes(source, false));
+        music = tap.build();
         music.startRecording();
         if (music.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IllegalStateException();
-        stage = "目标应用麦克风";
-        feed = (AudioTrack)ap.getMethod("createAudioTrackSource", am).invoke(policy, destination);
-        feed.play();
+        mode = requested;
         stage = "音频传输";
     }
 
@@ -107,15 +160,26 @@ final class MixRoute implements AutoCloseable {
         return peaks;
     }
 
-    @Override public void close() {
-        if (policy != null) {
-            try {
-                AudioManager.class.getMethod("unregisterAudioPolicy", type("AudioPolicy")).invoke(manager, policy);
-            } catch (Exception ignored) {}
-            policy = null;
-        }
-        if (feed != null) feed.release();
+    private void unregister(Object p) {
+        if (p == null) return;
+        try {
+            AudioManager.class.getMethod("unregisterAudioPolicy", type("AudioPolicy")).invoke(manager, p);
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseTap() {
         if (music != null) music.release();
+        music = null;
+        unregister(tapPolicy);
+        tapPolicy = null;
+        mode = -1;
+    }
+
+    @Override public void close() {
+        unregister(policy);
+        policy = null;
+        if (feed != null) feed.release();
+        releaseTap();
         if (mic != null) mic.release();
     }
 }

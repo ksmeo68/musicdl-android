@@ -18,10 +18,31 @@ final class MicMix {
     private final SharedPreferences prefs;
     private Session session;
     String status = "";
-    int voice, music;
+    int voice, music, mode, applied = -1;
+    final MixFloat floating;
+    String label() { return session == null ? "" : session.label; }
+    void chooseMode(int value) {
+        mode = MixMode.valid(value);
+        if (session != null) session.notifyUser();
+    }
+    void startSelected() {
+        if (active()) return;
+        try {
+            PackageManager pm = player.getPackageManager();
+            android.content.pm.ApplicationInfo app = pm.getApplicationInfo(target(), 0);
+            if (pm.checkPermission(android.Manifest.permission.RECORD_AUDIO, target()) != PackageManager.PERMISSION_GRANTED) {
+                status = "请先允许目标应用使用麦克风。";
+                return;
+            }
+            start(pm.getApplicationLabel(app).toString(), app.uid);
+        } catch (PackageManager.NameNotFoundException e) {
+            status = "请在播放器内选择接收应用。";
+        }
+    }
 
     MicMix(PlaybackService player) {
         this.player = player;
+        floating = new MixFloat(player, this);
         notices = player.getSystemService(NotificationManager.class);
         prefs = player.getSharedPreferences("mic-mix", Context.MODE_PRIVATE);
         notices.createNotificationChannel(new NotificationChannel(CHANNEL, "麦克风混音", NotificationManager.IMPORTANCE_LOW));
@@ -43,7 +64,12 @@ final class MicMix {
     boolean routed() { return active() && session.ready; }
 
     void start(String name, int uid) {
-        if (active() || !allowed() || !player.playing()) return;
+        if (active()) return;
+        if (!allowed()) { status = "请在播放器里允许通知和麦克风。"; return; }
+        if (!Shizuku.pingBinder() || Shizuku.checkSelfPermission() != 0) {
+            status = "请先启动并授权 Shizuku。";
+            return;
+        }
         status = "连接 Shizuku…";
         session = new Session(name, uid);
         try {
@@ -52,7 +78,7 @@ final class MicMix {
                 return;
             }
             session.notifyUser();
-            main.postDelayed(session.timeout, 10000);
+            main.postDelayed(session.timeout, 12000);
             Shizuku.bindUserService(session.args, session);
         } catch (RuntimeException error) { stop("无法启动，请检查 Shizuku 授权。"); }
     }
@@ -62,6 +88,8 @@ final class MicMix {
         if (old == null) return;
         session = null;
         voice = music = 0;
+        applied = -1;
+        if (mode == MixMode.ALL) mode = MixMode.PLAYER;
         main.removeCallbacksAndMessages(null);
         if (old.remote != null) {
             Parcel data = Parcel.obtain();
@@ -77,8 +105,10 @@ final class MicMix {
 
     private final class Session implements ServiceConnection, Runnable {
         final Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(new ComponentName(player, MixBridge.class))
-                .daemon(false).processNameSuffix("micmix").version(33);
-        final Runnable timeout = () -> { if (session == this) stop("混音连接超时，已停止。"); };
+                .daemon(false).processNameSuffix("micmix").version(34);
+        final Runnable timeout = () -> {
+            if (session == this) stop(this.remote == null ? "Shizuku 未回连，请检查管理器的权限受限提示后重启服务。" : "系统未能打开音频设备，请退出通话再试。");
+        };
         final IBinder life = new Binder();
         final long expiry = SystemClock.elapsedRealtime() + 7200000L;
         final String label;
@@ -94,7 +124,7 @@ final class MicMix {
                     new Intent(player, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
             notices.notify(NOTICE, new Notification.Builder(player, CHANNEL)
                     .setSmallIcon(R.drawable.ic_app).setContentTitle("麦克风混音 · " + label)
-                    .setContentText(ready ? "正在传送人声和音乐，点此返回播放器" : "正在连接，随时可停止")
+                    .setContentText(ready ? "人声 + " + MixMode.LABELS[mode] + " · 点此返回播放器" : "正在连接，随时可停止")
                     .setContentIntent(open).setDeleteIntent(off).setOngoing(true).setOnlyAlertOnce(true)
                     .addAction(new Notification.Action.Builder(null, "停止混音", off).build()).build());
         }
@@ -120,7 +150,8 @@ final class MicMix {
                     stop("混音授权已失效。");
                     return;
                 }
-                data.writeInt(player.playing() ? level() : 0);
+                data.writeInt(mode != MixMode.PLAYER || player.playing() ? level() : 0);
+                data.writeInt(mode);
                 if (!sent) {
                     data.writeString(target());
                     data.writeInt(uid);
@@ -134,13 +165,14 @@ final class MicMix {
                 if (state.startsWith("!")) { stop(state.substring(1)); return; }
                 voice = out.readInt();
                 music = out.readInt();
+                applied = out.readInt();
                 if (state.isEmpty() && !ready) {
                     main.removeCallbacks(timeout);
                     ready = true;
                     player.beginMix();
                     notifyUser();
                 }
-                status = ready ? "路由已开启 · " + label + "（请对方确认声音）" : state;
+                status = ready ? (applied == mode ? "发送中 · " + label + " · " + MixMode.LABELS[mode] : "切换来源中…") : state;
                 main.postDelayed(this, 200);
             } catch (Exception e) { stop("麦克风混音连接失败。"); }
             finally { data.recycle(); out.recycle(); }

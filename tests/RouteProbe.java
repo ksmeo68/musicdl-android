@@ -28,9 +28,10 @@ public final class RouteProbe {
             }).start();
             int peak = 0;
             for (int i = 0; i < 480; i++) {
-                int level = route.pump(i < 340 ? 50 : 0, i % 20 == 0) & 65535;
+                route.select(android.os.Process.myUid(), i / 160);
+                int level = route.pump(i < 400 ? 50 : 0, i % 20 == 0) & 65535;
                 peak = Math.max(level, peak);
-                if (i >= 340 && level != 0) throw new AssertionError("not muted");
+                if (i >= 400 && level != 0) throw new AssertionError("not muted");
             }
             System.out.println("Peak added " + peak);
             if (peak == 0) throw new AssertionError("silent playback tap");

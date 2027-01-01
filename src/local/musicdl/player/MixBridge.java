@@ -12,7 +12,8 @@ public final class MixBridge extends Binder {
     private final Context context;
     private final int owner;
     private volatile boolean started, stop;
-    private volatile int volume, voicePeak, musicPeak;
+    private volatile int volume, voicePeak, musicPeak, mode;
+    private volatile int applied = -1;
     private volatile String status = "准备麦克风…";
     private volatile long heartbeat = SystemClock.elapsedRealtime();
     private volatile long progress = heartbeat;
@@ -43,6 +44,7 @@ public final class MixBridge extends Binder {
         if (code == END) { stop = true; return true; }
         if (code != BEGIN && code != POLL) return super.onTransact(code, in, out, flags);
         volume = Math.max(0, Math.min(100, in.readInt()));
+        mode = MixMode.valid(in.readInt());
         heartbeat = SystemClock.elapsedRealtime();
         if (code == BEGIN) {
             if (started || stop) throw new IllegalStateException("Already in use");
@@ -57,6 +59,7 @@ public final class MixBridge extends Binder {
         out.writeString(status);
         out.writeInt(voicePeak);
         out.writeInt(musicPeak);
+        out.writeInt(applied);
         voicePeak = musicPeak = 0;
         return true;
     }
@@ -81,7 +84,10 @@ public final class MixBridge extends Binder {
             route.open(owner, uid);
             int ticks = 0;
             while (!stop && SystemClock.elapsedRealtime() - heartbeat < 6000) {
+                int selected = mode;
+                route.select(owner, selected);
                 int peaks = route.pump(volume, ticks++ % 25 == 0);
+                applied = selected;
                 voicePeak = Math.max(voicePeak, peaks >>> 16);
                 musicPeak = Math.max(musicPeak, peaks & 65535);
                 progress = SystemClock.elapsedRealtime();
@@ -90,7 +96,9 @@ public final class MixBridge extends Binder {
             if (!stop) status = "!混音连接超时，已停止。";
         } catch (Exception | LinkageError e) {
             Log.w("MusicMix", "Audio route unavailable", e);
-            status = "!" + (route == null ? step : route.stage) + "失败，已停止。请检查权限和设备兼容性。";
+            Throwable cause = e;
+            while (cause.getCause() != null && cause.getCause() != cause) cause = cause.getCause();
+            status = "!" + (route == null ? step : route.stage) + "失败 · " + cause.getClass().getSimpleName();
         } finally {
             if (route != null) route.close();
         }

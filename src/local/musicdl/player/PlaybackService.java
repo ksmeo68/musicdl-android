@@ -66,7 +66,9 @@ public class PlaybackService extends Service {
     private AudioFocusRequest focus;
     MicMix mix;
     void beginMix() { audioManager.abandonAudioFocusRequest(focus); }
-    void endMix() { if (playing()) pause(); }
+    void endMix() {
+        if (playing() && audioManager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) pause();
+    }
     private MediaPlayer player;
     private android.media.audiofx.LoudnessEnhancer boost;
     private float appliedSpeed = 1f;
@@ -401,7 +403,7 @@ public class PlaybackService extends Service {
                 int next = order.completed();
                 if (next >= 0) startItem(queue.get(next), null);
                 else {
-                    mix.stop("");
+                    if (mix.mode == MixMode.PLAYER) mix.stop("");
                     audioManager.abandonAudioFocusRequest(focus);
                     status = "播放结束";
                     updateSession();
@@ -642,6 +644,7 @@ public class PlaybackService extends Service {
     }
 
     private void close() {
+        mix.floating.hide();
         mix.stop("");
         sleep(0);
         checkpoint();
@@ -658,6 +661,7 @@ public class PlaybackService extends Service {
     }
 
     @Override public void onDestroy() {
+        mix.floating.hide();
         mix.stop("");
         main.removeCallbacksAndMessages(null);
         checkpoint();
