@@ -78,6 +78,17 @@ final class AudioSamples {
 
     private void decode(Context context, String uri, int startMs, boolean single,
                         BooleanSupplier cancel, Sink sink) throws Exception {
+        decodePcm(context, uri, startMs, cancel,
+            (buffer, format, time) -> convert(buffer, format, discard(format, time, startMs * 1000L), single, sink));
+        if (used > 0) flush(sink);
+    }
+
+    interface PcmSink {
+        boolean accept(ByteBuffer pcm, MediaFormat format, long timeUs) throws Exception;
+    }
+
+    static void decodePcm(Context context, String uri, int startMs, BooleanSupplier cancel, PcmSink sink)
+            throws Exception {
         if (!uri.startsWith("content://")) throw new IOException("请先下载歌曲");
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
@@ -114,7 +125,7 @@ final class AudioSamples {
                     int size = extractor.readSampleData(pcm, 0);
                     if (size < 0) break;
                     pcm.position(0).limit(size);
-                    if (convert(pcm, format, discard(format, time, start), single, sink)) return;
+                    if (sink.accept(pcm, format, time)) return;
                     if (!extractor.advance()) break;
                     continue;
                 }
@@ -138,13 +149,12 @@ final class AudioSamples {
                     if (info.size > 0) {
                         ByteBuffer buffer = codec.getOutputBuffer(out);
                         MediaFormat decoded = codec.getOutputFormat(out);
-                        if (convert(buffer, decoded, discard(decoded, info.presentationTimeUs, start), single, sink)) return;
+                        if (sink.accept(buffer, decoded, info.presentationTimeUs)) return;
                     }
                 } finally { codec.releaseOutputBuffer(out, false); }
                 last = SystemClock.elapsedRealtime();
                 if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break;
             }
-            if (used > 0) flush(sink);
         } finally {
             if (codec != null) codec.release();
             extractor.release();

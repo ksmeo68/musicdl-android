@@ -276,11 +276,13 @@ public class MainActivity extends Activity {
     @Override protected void onStop() {
         visible = false;
         if (recognitionDialog != null) recognitionDialog.dismiss();
+        if (editor != null) { editor.foreground = false; editor.pause(); }
         super.onStop();
     }
 
     @Override protected void onResume() {
         super.onResume();
+        if (editor != null) editor.foreground = true;
         if (hasLibraryView() && permitted()) loadLibrary();
     }
 
@@ -1917,6 +1919,8 @@ public class MainActivity extends Activity {
             labels.add("下移一首");
             actions.add(() -> playlists.swapSongs(playlist, item.uri, songs.get(index + 1).uri));
         }
+        labels.add("音频剪辑");
+        actions.add(() -> editAudio(item));
         labels.add("给歌曲改名");
         actions.add(() -> editSongTitle(item));
         labels.add("移出歌单");
@@ -2382,11 +2386,12 @@ public class MainActivity extends Activity {
     private void localOptions(PlaybackService.Item item) {
         String liked = listening.liked(item) ? "取消喜欢" : "加入我喜欢";
         new AlertDialog.Builder(this).setTitle(songTitle(item))
-            .setItems(new String[]{"下一首播放", liked, "加入歌单", "给歌曲改名"}, (d, i) -> {
+            .setItems(new String[]{"下一首播放", liked, "加入歌单", "给歌曲改名", "音频剪辑"}, (d, i) -> {
                 if (i == 0) playNext(item);
                 else if (i == 1) toggleLike(item);
                 else if (i == 2) chooseLocalPlaylist(Collections.singletonList(item), false);
-                else editSongTitle(item);
+                else if (i == 3) editSongTitle(item);
+                else editAudio(item);
             }).show();
     }
 
@@ -2545,6 +2550,9 @@ public class MainActivity extends Activity {
         addSetting(menu, sheet, "单曲音量", hasItem ? service.volume() + "%" : "未播放", hasItem && service.canPlay(), this::volumeDialog);
         addSetting(menu, sheet, "单曲倍速", hasItem ? String.format(Locale.ROOT, "%.2f×", service.speed()) : "未播放", hasItem, this::speedDialog);
         boolean local = hasItem && !service.current().uri.isEmpty();
+        addSetting(menu, sheet, "音频剪辑", "裁剪 / 压低", local, () -> {
+            if (service != null) editAudio(service.current());
+        });
         addSetting(menu, sheet, "加入歌单", "选择歌单", local, () -> {
             if (service != null && service.current() != null)
                 chooseLocalPlaylist(Collections.singletonList(service.current()), false);
@@ -2578,6 +2586,390 @@ public class MainActivity extends Activity {
             entry.setOnClickListener(v -> { sheet.dismiss(); run.run(); });
         } else entry.setAlpha(.4f);
         menu.addView(entry, new LinearLayout.LayoutParams(-1, dp(54)));
+    }
+
+    private ClipEditor editor;
+
+    private void editAudio(PlaybackService.Item item) {
+        if (editor != null || item == null || !item.uri.startsWith("content://")) {
+            toast("请先选择手机里的音乐");
+            return;
+        }
+        previewRequest++;
+        int start = 0;
+        if (service != null) {
+            if (service.current() != null && item.uri.equals(service.current().uri)) start = service.position();
+            service.pauseForPreview();
+        }
+        try {
+            editor = new ClipEditor(item);
+            editor.open(start);
+        } catch (java.io.IOException e) { toast("无法创建剪辑缓存，请检查剩余空间"); }
+    }
+
+    private final class ClipEditor {
+        final ClipAudio audio = new ClipAudio(getCacheDir());
+        final android.app.Dialog sheet = new android.app.Dialog(MainActivity.this);
+        final android.media.AudioManager manager = getSystemService(android.media.AudioManager.class);
+        final android.media.AudioFocusRequest focus = new android.media.AudioFocusRequest.Builder(
+            android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setOnAudioFocusChangeListener(change -> { if (change < 0) pause(); }).build();
+        final java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        final String title;
+        final String uri;
+        final LinearLayout panel = column(), controls = column(), edits = column();
+        final TextView status = text("正在读取本地音频…", 13, MUTED, false);
+        final TextView clock = text("", 18, INK, true);
+        final TextView help = text("", 13, MUTED, false);
+        final SeekBar seek = new SeekBar(MainActivity.this);
+        final Wave wave = new Wave();
+        final Button play = button("播放", true, this::toggle);
+        final Button mark = button("标起点", false, this::mark);
+        final Button head = button("剪掉前奏", false, () -> add(0, this.cursor, false));
+        final Button tail = button("剪掉尾奏", false, () -> add(this.cursor, audio.duration, false));
+        final Button preview = button("试听效果", false, () -> process(false));
+        final Button save = button("保存副本", true, () -> process(true));
+        final Button cut = button("剪掉选段", true, () -> finishRange(false));
+        final Button lower = button("压低选段", false, () -> finishRange(true));
+        final LinearLayout trim = row(), range = row(), bottom = row();
+        final android.widget.ProgressBar spinner = new android.widget.ProgressBar(MainActivity.this,
+            null, android.R.attr.progressBarStyleHorizontal);
+        android.media.MediaPlayer player;
+        int cursor, anchor = -1, originalCursor;
+        boolean processed, rendered, ready, moving, busy, foreground = true;
+        volatile boolean closed;
+
+        ClipEditor(PlaybackService.Item song) throws java.io.IOException {
+            title = songTitle(song);
+            uri = song.uri;
+        }
+
+        private String time(int ms) {
+            return String.format(java.util.Locale.ROOT,"%02d:%02d.%d", ms / 60000, ms / 1000 % 60, ms / 100 % 10);
+        }
+
+        private void actions(LinearLayout parent, Button... buttons) {
+            for (int i = 0; i < buttons.length; i++) {
+                LinearLayout.LayoutParams lp = weighted(1);
+                lp.leftMargin = i == 0 ? 0 : dp(6);
+                buttons[i].setMinHeight(dp(44));
+                buttons[i].setPadding(dp(2), dp(3), dp(2), dp(3));
+                parent.addView(buttons[i], lp);
+            }
+            parent.setPadding(0,dp(7),0,0);
+        }
+
+        void open(int start) {
+            sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+            sheet.setCanceledOnTouchOutside(false);
+            sheet.setOnCancelListener(d -> close());
+            sheet.setOnDismissListener(d -> close());
+            sheet.setOnKeyListener((d,key,event) -> {
+                if (key != android.view.KeyEvent.KEYCODE_BACK) return false;
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP) exit();
+                return true;
+            });
+            panel.setBackground(round(PAPER, 24));
+            panel.setPadding(dp(18), dp(14), dp(18), dp(18));
+            LinearLayout top = row();
+            top.addView(text("音频剪辑", 21, INK, true), weighted(1));
+            top.addView(button("关闭", false, this::exit));
+            panel.addView(top);
+            TextView name = text(title, 15, INK, true);
+            limitText(name, 1);
+            name.setPadding(0,dp(6),0,dp(3));
+            panel.addView(name);
+            panel.addView(status);
+            spinner.setIndeterminate(true);
+            panel.addView(spinner, new LinearLayout.LayoutParams(-1,dp(18)));
+            panel.addView(controls);
+            controls.addView(clock);
+            clock.setGravity(Gravity.CENTER);
+            clock.setPadding(0,dp(10),0,dp(5));
+            controls.addView(wave, new LinearLayout.LayoutParams(-1, dp(80)));
+            seek.setContentDescription("剪辑位置");
+            seek.setPadding(dp(8),0,dp(8),0);
+            controls.addView(seek, new LinearLayout.LayoutParams(-1,dp(36)));
+            seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onStartTrackingTouch(SeekBar s) { moving = true; pause(); }
+                public void onStopTrackingTouch(SeekBar s) { moving = false; jump(cursor); }
+                public void onProgressChanged(SeekBar s, int value, boolean user) {
+                    if (user) { if (moving) position(value); else jump(value); }
+                }
+            });
+            LinearLayout transport = row();
+            actions(transport, button("−5 秒", false, () -> jump(cursor-5000)),
+                button("−0.1", false, () -> jump(cursor-100)), play,
+                button("+0.1", false, () -> jump(cursor+100)), button("+5 秒", false, () -> jump(cursor+5000)));
+            controls.addView(transport);
+            help.setPadding(0,dp(12),0,dp(2));
+            controls.addView(help);
+            actions(trim, head, mark, tail);
+            controls.addView(trim);
+            actions(range, cut, lower, button("取消标记", false, () -> { anchor = -1; refresh(); }));
+            controls.addView(range);
+            actions(bottom, preview, save);
+            controls.addView(bottom);
+            controls.addView(edits);
+            TextView tip = text("剪掉会移除这一段的所有声音。压低保留节拍和时长，人声和伴奏一起降到 16%。原文件不变。",12,MUTED,false);
+            tip.setPadding(0,dp(12),0,0);
+            controls.addView(tip);
+            ScrollView scroller = new ScrollView(MainActivity.this);
+            scroller.addView(panel);
+            sheet.setContentView(scroller);
+            sheet.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+            sheet.getWindow().setGravity(Gravity.BOTTOM);
+            sheet.show();
+            sheet.getWindow().setLayout(-1,-2);
+            waiting("正在读取本地音频…");
+            worker.execute(() -> {
+                try {
+                    audio.load(getApplicationContext(),uri,() -> closed);
+                    float[] peaks = audio.waveform(180);
+                    post(() -> { wave.peaks = peaks; prepare(false, start, false); });
+                } catch (Exception e) { post(() -> failure(e)); }
+            });
+        }
+
+        void post(Runnable r) { main.post(() -> { if (!closed && !dead) r.run(); }); }
+        void waiting(String label) {
+            busy = true;
+            status.setText(label);
+            spinner.setVisibility(View.VISIBLE);
+            controls.setVisibility(View.GONE);
+        }
+        void failure(Exception e) {
+            busy = false;
+            status.setText(e instanceof java.io.IOException && e.getMessage() != null
+                && e.getMessage().matches(".*[一-鿿].*") ? e.getMessage() : "处理失败，请检查文件格式和剩余空间");
+            spinner.setVisibility(View.GONE);
+            if (ready) controls.setVisibility(View.VISIBLE);
+        }
+        void prepare(boolean edited, int start, boolean auto) {
+            release();
+            processed = edited;
+            android.media.MediaPlayer p = player = new android.media.MediaPlayer();
+            try {
+                p.setDataSource((edited ? audio.result : audio.source).getAbsolutePath());
+                p.setOnErrorListener((mp,what,extra) -> {
+                    if (mp == player) { release(); failure(new java.io.IOException("无法试听这份音频")); }
+                    return true;
+                });
+                p.setOnPreparedListener(mp -> {
+                    if (closed || mp != player) return;
+                    ready = true;
+                    busy = false;
+                    spinner.setVisibility(View.GONE);
+                    controls.setVisibility(View.VISIBLE);
+                    seek.setMax(edited ? audio.timeline(audio.duration) : audio.duration);
+                    jump(start);
+                    refresh();
+                    if (auto && foreground && visible) toggle();
+                });
+                p.setOnCompletionListener(mp -> {
+                    if (mp == player) { pause(); position(seek.getMax()); }
+                });
+                p.prepareAsync();
+            } catch (Exception e) { release(); failure(e); }
+        }
+
+        void enabled(Button b, boolean on) { b.setEnabled(on); b.setAlpha(on ? 1f : .45f); }
+
+        void refresh() {
+            boolean pending = anchor >= 0;
+            boolean changed = !audio.edits.isEmpty();
+            status.setText((processed ? "试听剪辑版" : "原曲") + "  ·  " + audio.edits.size() + " 处修改  ·  成品 "
+                + time(audio.timeline(audio.duration)) + "  /  " + TransferProgress.size(audio.bytes()));
+            trim.setVisibility(processed || pending ? View.GONE : View.VISIBLE);
+            range.setVisibility(pending ? View.VISIBLE : View.GONE);
+            bottom.setVisibility(pending ? View.GONE : View.VISIBLE);
+            preview.setText(processed ? "返回编辑" : "试听效果");
+            enabled(preview,changed);
+            enabled(save,changed);
+            help.setText(processed ? "正在查看剪辑结果，可拖动试听。返回编辑可以继续修改。"
+                : pending ? "起点 " + time(anchor) + "  ·  播放或拖到终点，再选处理方式。"
+                : "定位到前奏结束或尾奏开始处，点对应按钮。剪中间一段，先点「标起点」。");
+            edits.removeAllViews();
+            if (!processed) for (int i = audio.edits.size()-1; i >= 0; i--) {
+                ClipAudio.Edit e = audio.edits.get(i);
+                LinearLayout line = row();
+                line.setPadding(0,dp(8),0,0);
+                TextView span = text((e.quiet ? "压低  " : "剪掉  ") + time(e.from) + " – " + time(e.to),14,INK,false);
+                span.setOnClickListener(v -> jump(e.from));
+                span.setMinimumHeight(dp(40));
+                span.setGravity(Gravity.CENTER_VERTICAL);
+                line.addView(span,weighted(1));
+                line.addView(button("撤销",false, () -> {
+                    audio.edits.remove(e);
+                    rendered = false;
+                    refresh();
+                }));
+                edits.addView(line);
+            }
+            position(cursor);
+        }
+
+        void mark() {
+            if (player.isPlaying()) position(player.getCurrentPosition());
+            anchor = cursor;
+            refresh();
+        }
+        void finishRange(boolean quiet) {
+            if (player.isPlaying()) position(player.getCurrentPosition());
+            add(Math.min(anchor,cursor), Math.max(anchor,cursor), quiet);
+        }
+        void add(int from, int to, boolean quiet) {
+            String error = audio.add(from,to,quiet);
+            if (!error.isEmpty()) { toast(error); return; }
+            pause();
+            anchor = -1;
+            rendered = false;
+            refresh();
+        }
+
+        void process(boolean saving) {
+            if (busy || !ready || audio.edits.isEmpty()) return;
+            pause();
+            if (!saving && processed) {
+                waiting("返回原曲…");
+                prepare(false,originalCursor,false);
+                return;
+            }
+            if (!processed) originalCursor = cursor;
+            waiting(saving ? "正在保存 WAV 副本…" : "正在生成试听…");
+            int seam = audio.timeline(audio.edits.get(audio.edits.size()-1).from);
+            boolean needsRender = !rendered;
+            worker.execute(() -> {
+                try {
+                    if (needsRender) audio.render(() -> closed);
+                    if (saving) {
+                        PlaybackService.Item saved = audio.export(getApplicationContext(),title,() -> closed);
+                        post(() -> {
+                            close();
+                            if (permitted()) loadLibrary();
+                            new AlertDialog.Builder(MainActivity.this).setTitle("剪辑版已保存")
+                                .setMessage(saved.title + "\nMusic/musicdl/Clips/")
+                                .setPositiveButton("加入歌单",(d,i) -> chooseLocalPlaylist(Collections.singletonList(saved),false))
+                                .setNeutralButton("播放副本",(d,i) -> playLocal(Collections.singletonList(saved),0))
+                                .setNegativeButton("完成",null).show();
+                        });
+                    } else post(() -> { rendered = true; prepare(true,Math.max(0,seam-3000),true); });
+                } catch (Exception e) { post(() -> failure(e)); }
+            });
+        }
+
+        void position(int value) {
+            cursor = Math.max(0,Math.min(value,seek.getMax()));
+            clock.setText(time(cursor) + "   /   " + time(seek.getMax()));
+            if (!moving) seek.setProgress(cursor);
+            wave.invalidate();
+        }
+        void jump(int ms) {
+            if (!ready || busy) return;
+            pause();
+            position(ms);
+            player.seekTo(cursor, android.media.MediaPlayer.SEEK_CLOSEST);
+        }
+        final Runnable tick = new Runnable() {
+            @Override public void run() {
+                if (!ready || closed || !player.isPlaying()) return;
+                position(player.getCurrentPosition());
+                main.postDelayed(this,60);
+            }
+        };
+        void toggle() {
+            if (!ready || busy) return;
+            if (player.isPlaying()) { pause(); return; }
+            if (manager.requestAudioFocus(focus) != android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                toast("暂时无法播放"); return;
+            }
+            if (cursor >= seek.getMax()) {
+                player.seekTo(0);
+                position(0);
+            }
+            player.start();
+            play.setText("暂停");
+            main.removeCallbacks(tick);
+            main.postDelayed(tick,90);
+        }
+        void pause() {
+            main.removeCallbacks(tick);
+            if (ready && player.isPlaying()) player.pause();
+            manager.abandonAudioFocusRequest(focus);
+            play.setText("播放");
+        }
+        void release() {
+            pause();
+            ready = false;
+            if (player != null) player.release();
+            player = null;
+        }
+        void exit() {
+            pause();
+            if (audio.edits.isEmpty() && anchor < 0) { close(); return; }
+            new AlertDialog.Builder(MainActivity.this).setTitle("放弃这次剪辑？")
+                .setMessage("关闭后不保留未保存的修改。原文件不变。")
+                .setPositiveButton("放弃剪辑",(d,i) -> close()).setNegativeButton("继续编辑",null).show();
+        }
+        void close() {
+            if (closed) return;
+            closed = true;
+            release();
+            editor = null;
+            sheet.dismiss();
+            worker.execute(audio::dispose);
+            worker.shutdown();
+        }
+
+        final class Wave extends View {
+            final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            float[] peaks;
+            Wave() {
+                super(MainActivity.this);
+                setBackground(round(Color.WHITE,14));
+                setContentDescription("音频波形，点按定位");
+                setClickable(true);
+            }
+            float x(int ms) { return dp(8) + (getWidth()-2*dp(8)) * (ms/(float)seek.getMax()); }
+            @Override public boolean onTouchEvent(android.view.MotionEvent e) {
+                if (!ready || busy) return false;
+                if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) {
+                    jump(Math.round((e.getX()-dp(8)) * seek.getMax() / Math.max(1,getWidth()-2*dp(8))));
+                    performClick();
+                }
+                return true;
+            }
+            @Override public boolean performClick() { super.performClick(); return true; }
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                if (peaks == null || seek.getMax() <= 0) return;
+                if (!processed) {
+                    for (ClipAudio.Edit e : audio.edits) {
+                        paint.setColor(e.quiet ? 0x45e6a217 : 0x40eb4565);
+                        canvas.drawRect(x(e.from),0,x(e.to),getHeight(),paint);
+                    }
+                    if (anchor >= 0) {
+                        paint.setColor(0x366746ce);
+                        canvas.drawRect(x(Math.min(anchor,cursor)),0,x(Math.max(anchor,cursor)),getHeight(),paint);
+                    }
+                }
+                int center = getHeight()/2;
+                paint.setStrokeWidth(dp(1));
+                for (int i=0; i<peaks.length; i++) {
+                    int ms = (int)(audio.duration * (i + .5) / peaks.length);
+                    float height = peaks[i];
+                    if (processed) {
+                        for (ClipAudio.Edit e : audio.edits) if (ms >= e.from && ms < e.to) height *= e.quiet ? .16f : 0f;
+                        ms = audio.timeline(ms);
+                    }
+                    int half = Math.max(dp(1),Math.round(height * center * .82f));
+                    paint.setColor(ms <= cursor ? ACCENT : 0xffb8b0d7);
+                    canvas.drawLine(x(ms),center-half,x(ms),center+half,paint);
+                }
+                paint.setStrokeWidth(dp(2));
+                paint.setColor(INK);
+                canvas.drawLine(x(cursor),dp(4),x(cursor),getHeight()-dp(4),paint);
+            }
+        }
     }
 
     private void timerDialog() {
@@ -3297,6 +3689,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         dead = true;
+        if (editor != null) editor.close();
         if (downloads != null) downloads.sheet.dismiss();
         stopVoice = true;
         lyricRequest++;

@@ -335,6 +335,169 @@ public final class DownloadCheck extends Instrumentation {
         results.putString("numbering","PASS: source playlist, restore metadata, swap, deletion, local title");
     }
 
+    private void compressedClip(Bundle result) throws Exception {
+        android.media.MediaFormat format = android.media.MediaFormat.createAudioFormat("audio/mp4a-latm",44100,2);
+        format.setInteger("bitrate",128000);
+        format.setInteger("aac-profile",2);
+        ContentResolver resolver = context.getContentResolver();
+        ContentValues values = new ContentValues();
+        values.put("_display_name","ClipAAC"+System.currentTimeMillis()+".m4a");
+        values.put("relative_path","Music/musicdl/");
+        values.put("mime_type","audio/mp4");
+        values.put("is_pending",1);
+        android.net.Uri uri = resolver.insert(android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,values);
+        Object clip = construct("ClipAudio",new Class[]{File.class},context.getCacheDir());
+        try {
+            try (ParcelFileDescriptor fd=resolver.openFileDescriptor(uri,"rw")) {
+                android.media.MediaMuxer mux = new android.media.MediaMuxer(fd.getFileDescriptor(),0);
+                android.media.MediaCodec encoder = android.media.MediaCodec.createEncoderByType("audio/mp4a-latm");
+                try {
+                    encoder.configure(format,null,null,android.media.MediaCodec.CONFIGURE_FLAG_ENCODE);
+                    encoder.start();
+                    android.media.MediaCodec.BufferInfo info = new android.media.MediaCodec.BufferInfo();
+                    int frame = 0, track = -1;
+                    byte[] zero = new byte[4096];
+                    long deadline = SystemClock.elapsedRealtime()+12000;
+                    while (SystemClock.elapsedRealtime()<deadline) {
+                        int slot = frame<=100 ? encoder.dequeueInputBuffer(3000) : -1;
+                        if (slot>=0) {
+                            encoder.getInputBuffer(slot).put(zero);
+                            encoder.queueInputBuffer(slot,0,frame==100?0:4096,frame*1024000000L/44100,frame==100?4:0);
+                            frame++;
+                        }
+                        int index = encoder.dequeueOutputBuffer(info,3000);
+                        if (index == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            track = mux.addTrack(encoder.getOutputFormat());
+                            mux.start();
+                        } else if (index>=0) {
+                            if (info.size>0 && (info.flags&2)==0)
+                                mux.writeSampleData(track,encoder.getOutputBuffer(index),info);
+                            encoder.releaseOutputBuffer(index,false);
+                            if ((info.flags&4)!=0) break;
+                        }
+                    }
+                    mux.stop();
+                } finally { encoder.release(); mux.release(); }
+            }
+            values.clear();
+            values.put("is_pending",0);
+            resolver.update(uri,values,null,null);
+            BooleanSupplier no = () -> false;
+            call(clip,"load",context,uri.toString(),no);
+            int duration = (int)field(clip,"duration");
+            check(duration>2200 && duration<2500,"AAC decode duration "+duration);
+            call(clip,"add",0,500,false);
+            call(clip,"render",no);
+            check(Math.abs(((File)field(clip,"result")).length()-44-(duration-500)*176.4)<180,"AAC trim");
+            result.putString("aac","PASS: M4A stereo decode and trim");
+        } finally {
+            call(clip,"dispose");
+            resolver.delete(uri,null,null);
+        }
+    }
+
+    private void clip(Activity a, Bundle result) throws Exception {
+        // Synthetic stereo square pulses with unequal left/right channels. No music or network.
+        String title = "ClipTest"+System.currentTimeMillis();
+        int rate = 44100, size = rate * 8 * 4;
+        java.nio.ByteBuffer pcm = java.nio.ByteBuffer.allocate(size+44).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        pcm.putInt(0x46464952).putInt(size+36).putInt(0x45564157).putInt(0x20746d66).putInt(16);
+        pcm.putShort((short)1).putShort((short)2).putInt(rate).putInt(rate*4).putShort((short)4).putShort((short)16);
+        pcm.putInt(0x61746164).putInt(size);
+        for(int i=0;i<8*rate;i++) {
+            int amplitude = (i/100%2==0 ? -1 : 1) * (i/rate+1)*100;
+            pcm.putShort((short)amplitude).putShort((short)(-2*amplitude));
+        }
+        ContentResolver resolver = context.getContentResolver();
+        android.net.Uri root = android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
+        ContentValues values = new ContentValues();
+        values.put("_display_name",title+".wav");
+        values.put("relative_path","Music/musicdl/");
+        values.put("mime_type","audio/wav");
+        values.put("is_pending",1);
+        android.net.Uri uri = resolver.insert(root,values);
+        try(OutputStream out=resolver.openOutputStream(uri)) { out.write(pcm.array()); }
+        values.clear();
+        values.put("is_pending",0);
+        resolver.update(uri,values,null,null);
+        Object song = construct("PlaybackService$Item",new Class[]{String.class,String.class,String.class},
+            uri.toString(),title,"Tester");
+        ui(() -> call(a,"editAudio",song));
+        Object editor = field(a,"editor");
+        until(() -> (boolean)field(editor,"ready"),"load clip");
+        Object clip = field(editor,"audio");
+        check((int)field(clip,"duration")==8000,"input duration");
+        ui(() -> {
+            call(editor,"jump",1000);
+            find("剪掉前奏").performClick();
+            call(editor,"jump",7000);
+            find("剪掉尾奏").performClick();
+            call(editor,"jump",3000);
+            find("标起点").performClick();
+            call(editor,"jump",4000);
+            find("剪掉选段").performClick();
+            call(editor,"jump",5000);
+            find("标起点").performClick();
+            call(editor,"jump",6000);
+            find("压低选段").performClick();
+            check(!(call(clip,"add",3000,4500,false)).equals(""),"overlap");
+            find("撤销").performClick();
+            check(((List<?>)field(clip,"edits")).size()==3,"undo");
+            call(editor,"jump",5000);
+            find("标起点").performClick();
+            call(editor,"jump",6000);
+            find("压低选段").performClick();
+            return null;
+        });
+        waitForIdleSync();
+        if (capture) {
+            SystemClock.sleep(400);
+            android.graphics.Bitmap image = getUiAutomation().takeScreenshot();
+            try (FileOutputStream out = new FileOutputStream(new File(context.getExternalFilesDir(null),"clip-ui.png"))) {
+                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out);
+            } finally { image.recycle(); }
+        }
+        ui(() -> find("试听效果").performClick());
+        until(() -> !(boolean)field(editor,"busy"),"render timed out");
+        check((boolean)field(editor,"ready") && (boolean)field(editor,"processed"),
+            "preview: "+((TextView)field(editor,"status")).getText());
+        check(((SeekBar)field(editor,"seek")).getMax()==5000,"preview duration");
+        ui(() -> find("返回编辑").performClick());
+        until(() -> (boolean)field(editor,"ready") && !(boolean)field(editor,"processed"),"return to original");
+        ui(() -> find("保存副本").performClick());
+        until(() -> !(boolean)field(editor,"busy") || field(a,"editor")==null,"export timeout");
+        check(field(a,"editor")==null,"export: "+((TextView)field(editor,"status")).getText());
+        waitForIdleSync();
+        ui(() -> find("完成").performClick());
+        android.net.Uri exported;
+        try(android.database.Cursor c=resolver.query(root,new String[]{"_id"},"_display_name=?",
+                new String[]{title+"（剪辑版）.wav"},null)) {
+            check(c!=null && c.moveToFirst(),"export missing");
+            exported = ContentUris.withAppendedId(root,c.getLong(0));
+        }
+        try(DataInputStream in=new DataInputStream(resolver.openInputStream(uri))) {
+            byte[] original=new byte[size+44];
+            in.readFully(original);
+            check(Arrays.equals(pcm.array(),original),"original modified");
+        }
+        try(DataInputStream in=new DataInputStream(resolver.openInputStream(exported))) {
+            byte[] bytes=new byte[rate*5*4+44];
+            in.readFully(bytes);
+            check(in.read()==-1,"length");
+            java.nio.ByteBuffer view=java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            check(view.getInt(24)==rate && view.getShort(22)==2 && view.getInt(40)==bytes.length-44,"header");
+            int[] expected={200,300,500,96,700};
+            for(int i=0;i<5;i++) {
+                int p=44+(rate*i+rate/2)*4;
+                check(Math.abs(view.getShort(p))==expected[i] && Math.abs(view.getShort(p+2))==expected[i]*2,"samples "+i);
+            }
+            check(view.getShort(44+2*rate*4)==0 && view.getShort(44+2*rate*4-4)==0,"seam");
+        }
+        resolver.delete(exported,null,null);
+        resolver.delete(uri,null,null);
+        result.putString("clip","PASS: stereo, head, tail, middle, attenuation, undo, preview, original preserved");
+    }
+
     @Override public void onStart() {
         Bundle result = new Bundle();
         try (ServerSocket server = new ServerSocket()) {
@@ -356,6 +519,8 @@ public final class DownloadCheck extends Instrumentation {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             Activity activity = startActivitySync(launch);
             until(() -> field(activity,"service")!=null,"service");
+            clip(activity,result);
+            compressedClip(result);
             history(activity,result);
             String prefix = "T"+System.currentTimeMillis();
             Object library = field(activity,"playlists");
