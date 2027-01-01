@@ -79,7 +79,7 @@ public final class MixBridge extends Binder {
             }
             if (stop) return;
             step = "初始化音频";
-            route = new MixRoute(context);
+            route = new MixRoute(context, app);
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
             route.open(owner, uid);
             int ticks = 0;

@@ -20,11 +20,16 @@ final class MixRoute implements AutoCloseable {
     private AudioTrack feed;
     String stage = "音频策略";
     private final short[] voice = new short[480], backing = new short[960], output = new short[960];
-    private final VoiceMix mixer = new VoiceMix();
+    private final VoiceMix mixer;
     private final MusicBuffer fifo = new MusicBuffer();
     private final short[] incoming = new short[MusicBuffer.BLOCK * 4];
 
     MixRoute(Context context) throws Exception {
+        this(context, "");
+    }
+
+    MixRoute(Context context, String targetApp) throws Exception {
+        mixer = new VoiceMix(targetApp);
         // A UserService has shell UID but its base context can carry the host package.
         Context base = context.createPackageContext("com.android.shell", 0);
         shell = new android.content.ContextWrapper(base) {
@@ -127,7 +132,7 @@ final class MixRoute implements AutoCloseable {
         stage = "切换声音来源";
         releaseTap();
         fifo.reset();
-        mixer.resetMusic();
+        mixer.resetMusic(requested == MixMode.PLAYER);
         Object source = mix(owner, false, requested);
         tapPolicy = register(source);
         stage = "播放声音采集";
