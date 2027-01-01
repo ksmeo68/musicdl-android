@@ -64,6 +64,9 @@ public class PlaybackService extends Service {
     private MediaSession session;
     private AudioManager audioManager;
     private AudioFocusRequest focus;
+    MicMix mix;
+    void beginMix() { audioManager.abandonAudioFocusRequest(focus); }
+    void endMix() { if (playing()) pause(); }
     private MediaPlayer player;
     private android.media.audiofx.LoudnessEnhancer boost;
     private float appliedSpeed = 1f;
@@ -116,6 +119,7 @@ public class PlaybackService extends Service {
         // A completion callback may already be queued when the timer pauses at the boundary.
         pausedByTimer = true;
         resumeAfterRestore = false;
+        mix.stop("");
         status = "定时已结束";
         pause();
     }
@@ -148,6 +152,7 @@ public class PlaybackService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        mix = new MicMix(this);
         String savedMode = getSharedPreferences("playback", MODE_PRIVATE)
             .getString("mode", PlaybackOrder.Mode.SEQUENTIAL.name());
         try { order.mode(PlaybackOrder.Mode.valueOf(savedMode)); }
@@ -157,8 +162,8 @@ public class PlaybackService extends Service {
         audioManager = getSystemService(AudioManager.class);
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(AUDIO)
             .setOnAudioFocusChangeListener(change -> {
-                if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
-                    pause();
+                if (!mix.routed() && (change == AudioManager.AUDIOFOCUS_LOSS
+                        || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) pause();
             }).build();
         session = new MediaSession(this, "musicdl");
         session.setFlags(MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS | MediaSession.FLAG_HANDLES_MEDIA_BUTTONS);
@@ -184,6 +189,7 @@ public class PlaybackService extends Service {
         else if (NEXT.equals(action)) next(true);
         else if (PREVIOUS.equals(action)) next(false);
         else if (CLOSE.equals(action)) close();
+        else if (MicMix.STOP.equals(action)) mix.stop("");
         return START_NOT_STICKY;
     }
 
@@ -386,6 +392,7 @@ public class PlaybackService extends Service {
                 if (completed != player || pausedByTimer) return;
                 if (sleepAtEnd || (sleepDeadline != 0 && SystemClock.elapsedRealtime() >= sleepDeadline)) {
                     sleep(0);
+                    mix.stop("");
                     status = "播放结束";
                     audioManager.abandonAudioFocusRequest(focus);
                     updateSession();
@@ -394,6 +401,7 @@ public class PlaybackService extends Service {
                 int next = order.completed();
                 if (next >= 0) startItem(queue.get(next), null);
                 else {
+                    mix.stop("");
                     audioManager.abandonAudioFocusRequest(focus);
                     status = "播放结束";
                     updateSession();
@@ -414,6 +422,7 @@ public class PlaybackService extends Service {
     }
 
     private void playbackError(String message) {
+        mix.stop("");
         sleepAtEnd = false;
         releasePlayer();
         audioManager.abandonAudioFocusRequest(focus);
@@ -427,7 +436,7 @@ public class PlaybackService extends Service {
     private void resume() {
         if (!ready || player == null) return;
         startForeground(NOTIFICATION, notification());
-        if (audioManager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+        if (!mix.routed() && audioManager.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             status = "音频正被其他应用占用。";
             updateSession();
             return;
@@ -633,6 +642,7 @@ public class PlaybackService extends Service {
     }
 
     private void close() {
+        mix.stop("");
         sleep(0);
         checkpoint();
         main.removeCallbacks(widgetTick);
@@ -648,6 +658,7 @@ public class PlaybackService extends Service {
     }
 
     @Override public void onDestroy() {
+        mix.stop("");
         main.removeCallbacksAndMessages(null);
         checkpoint();
         releasePlayer();

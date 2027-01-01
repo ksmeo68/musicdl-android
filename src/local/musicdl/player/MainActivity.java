@@ -2534,6 +2534,12 @@ public class MainActivity extends Activity {
         });
     }
 
+    private AlertDialog mixDialog;
+    private void showMixer() {
+        if (service == null || dead) return;
+        mixDialog = new MixPanel(this, service).show();
+    }
+
     private void showMore() {
         android.app.Dialog sheet = new android.app.Dialog(this);
         sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
@@ -2546,6 +2552,7 @@ public class MainActivity extends Activity {
         boolean hasItem = service != null && service.current() != null;
         String timer = service == null ? "" : service.sleepLabel();
         addSetting(menu, sheet, "下载管理", downloadLabel(), true, this::showDownloads);
+        addSetting(menu, sheet, "麦克风混音", service != null && service.mix.active() ? "已开启" : "微信 / 游戏", service != null, this::showMixer);
         addSetting(menu, sheet, "定时关闭", timer.isEmpty() ? "未开启" : timer, service != null, this::timerDialog);
         addSetting(menu, sheet, "单曲音量", hasItem ? service.volume() + "%" : "未播放", hasItem && service.canPlay(), this::volumeDialog);
         addSetting(menu, sheet, "单曲倍速", hasItem ? String.format(Locale.ROOT, "%.2f×", service.speed()) : "未播放", hasItem, this::speedDialog);
@@ -3690,6 +3697,7 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy() {
         dead = true;
         if (editor != null) editor.close();
+        if (mixDialog != null) mixDialog.dismiss();
         if (downloads != null) downloads.sheet.dismiss();
         stopVoice = true;
         lyricRequest++;

@@ -522,6 +522,28 @@ public final class DownloadCheck extends Instrumentation {
             clip(activity,result);
             compressedClip(result);
             history(activity,result);
+            ui(() -> call(activity,"showMixer"));
+            ui(() -> {
+                ((SeekBar)find("发送音乐音量")).setProgress(19);
+                return find("返回播放器").performClick();
+            });
+            ui(() -> call(activity,"showMixer"));
+            ui(() -> {
+                check(((SeekBar)find("发送音乐音量")).getProgress()==19, "mix gain not saved");
+                check(!(Boolean)call(field(field(activity,"service"),"mix"),"active"),"auto start");
+                return find("返回播放器").performClick();
+            });
+            Object mixer = construct("VoiceMix",new Class<?>[0]);
+            short[] voice = {-32768,32767,-10000,10000,0};
+            short[] backing = new short[10], mixOut = new short[10];
+            Arrays.fill(backing,(short)32767);
+            for (int i=0;i<80;i++) call(mixer,"process",voice,backing,10,mixOut,100);
+            check(mixOut[0]==-32768 && mixOut[2]==32767 && mixOut[8]>9000 && mixOut[8]<10000,"voice headroom + duck");
+            for (int volume : new int[]{0,100}) {
+                call(mixer,"process",voice,backing,volume==0?10:0,mixOut,volume);
+                for (int i=0;i<10;i++) check(mixOut[i]==voice[i/2],"voice changed");
+            }
+            result.putString("mix","PASS: voice, ducking, headroom, mute, gain persistence, default off");
             String prefix = "T"+System.currentTimeMillis();
             Object library = field(activity,"playlists");
             Object first = ui(() -> call(library,"create",prefix,Collections.emptyList()));

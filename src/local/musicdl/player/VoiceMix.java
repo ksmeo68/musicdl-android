@@ -1,0 +1,31 @@
+package local.musicdl.player;
+
+/** A mono microphone and a stereo music bus at 48 kHz. Never scale the microphone. */
+final class VoiceMix {
+    private float gain;
+    private int hold;
+
+    int process(short[] mic, short[] music, int samples, short[] output, int volume) {
+        int peak = 0;
+        for (short v : mic) peak = Math.max(peak, Math.abs((int)v));
+        if (peak >= 1800) hold = 28; // hold the lower level over brief gaps in speech
+        else if (hold > 0) hold--;
+        float target = Math.max(0, Math.min(volume, 100)) * (hold > 0 ? .003f : .01f);
+        if (target == 0) gain = 0;
+        float end = gain + (target - gain) * (gain > target ? .7f : .08f);
+        float ramp = (end - gain) / mic.length;
+        int musicPeak = 0;
+        for (int i = 0; i < mic.length; i++) {
+            int voice = mic[i], j = i * 2;
+            int mono = j + 1 < samples ? (music[j] + music[j + 1]) / 2 : 0;
+            gain += ramp;
+            // Reduce just the backing signal near a full-scale voice peak.
+            int room = Math.max(0, 32767 - Math.abs(voice));
+            int added = Math.max(-room, Math.min(room, Math.round(gain * mono)));
+            output[j] = output[j + 1] = (short)(voice + added);
+            musicPeak = Math.max(musicPeak, Math.abs(added));
+        }
+        gain = end;
+        return peak << 16 | musicPeak;
+    }
+}

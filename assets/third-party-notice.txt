@@ -14,6 +14,11 @@ SenseVoice Small (FunAudioLLM), int8 ONNX conversion by csukuangfj
 https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
 https://github.com/FunAudioLLM/SenseVoice
 
+Shizuku API 13.1.5 (api, provider, aidl, shared)
+https://github.com/RikkaApps/Shizuku-API
+Copyright (c) 2021 RikkaW
+MIT License (same text below)
+
 ONNX Runtime
 MIT License
 
