@@ -21,6 +21,8 @@ final class MixRoute implements AutoCloseable {
     String stage = "音频策略";
     private final short[] voice = new short[480], backing = new short[960], output = new short[960];
     private final VoiceMix mixer = new VoiceMix();
+    private final MusicBuffer fifo = new MusicBuffer();
+    private final short[] incoming = new short[MusicBuffer.BLOCK * 4];
 
     MixRoute(Context context) throws Exception {
         // A UserService has shell UID but its base context can carry the host package.
@@ -124,12 +126,14 @@ final class MixRoute implements AutoCloseable {
         if (mode == requested) return;
         stage = "切换声音来源";
         releaseTap();
+        fifo.reset();
+        mixer.resetMusic();
         Object source = mix(owner, false, requested);
         tapPolicy = register(source);
         stage = "播放声音采集";
         AudioRecord.Builder tap = new AudioRecord.Builder().setContext(shell)
                 .setAudioFormat(format(AudioFormat.CHANNEL_IN_STEREO))
-                .setBufferSizeInBytes(Math.max(7680, AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_STEREO, PCM)));
+                .setBufferSizeInBytes(Math.max(15360, AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_STEREO, PCM)));
         AudioRecord.Builder.class.getMethod("setAudioAttributes", AudioAttributes.class)
                 .invoke(tap, attributes(source, false));
         music = tap.build();
@@ -153,8 +157,10 @@ final class MixRoute implements AutoCloseable {
             }
         }
         // A paused player must never block live speech or replay the previous block.
-        int n = music.read(backing, 0, backing.length, AudioRecord.READ_NON_BLOCKING);
-        if (n < 0) throw new IllegalStateException("music read " + n);
+        int count = music.read(incoming, 0, incoming.length, AudioRecord.READ_NON_BLOCKING);
+        if (count < 0) throw new IllegalStateException("music read " + count);
+        if (gain == 0) fifo.reset();
+        int n = gain == 0 ? 0 : fifo.pull(incoming, count, backing);
         int peaks = mixer.process(voice, backing, n, output, gain);
         if (feed.write(output, 0, output.length) != output.length) throw new IllegalStateException("track write");
         return peaks;

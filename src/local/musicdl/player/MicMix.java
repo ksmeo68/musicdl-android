@@ -105,7 +105,7 @@ final class MicMix {
 
     private final class Session implements ServiceConnection, Runnable {
         final Shizuku.UserServiceArgs args = new Shizuku.UserServiceArgs(new ComponentName(player, MixBridge.class))
-                .daemon(false).processNameSuffix("micmix").version(34);
+                .daemon(false).processNameSuffix("micmix").version(35);
         final Runnable timeout = () -> {
             if (session == this) stop(this.remote == null ? "Shizuku 未回连，请检查管理器的权限受限提示后重启服务。" : "系统未能打开音频设备，请退出通话再试。");
         };
