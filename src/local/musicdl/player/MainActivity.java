@@ -80,7 +80,7 @@ public class MainActivity extends Activity {
     private static final int PERMISSION = 15;
     private static final int DELETE_MEDIA = 16;
     private static final int DELETE_MEDIA_LEGACY = 17;
-    private static final int RECOGNIZE_PERMISSION = 18;
+    private static final int RECOGNIZE_PERMISSION = 18, RECOGNIZE_PLAYBACK = 24;
     private static final int PLAYLIST_BACKUP_FOLDER = 19;
     private static final int IMPORT_PLAYLIST = 20, SAVE_PLAYLIST = 21;
     private Uri outgoingPlaylist;
@@ -123,6 +123,9 @@ public class MainActivity extends Activity {
     private volatile int searchRequest;
     private volatile int recognitionRequest;
     private AlertDialog recognitionDialog;
+    private boolean internalRecognition, identifying;
+    private android.media.AudioDeviceInfo recognitionInput;
+    private Runnable pendingRecognition;
     private final Set<String> extraEnabled = new HashSet<>();
     private List<DesktopSources.Option> extraSources = new ArrayList<>();
     private String desktopToken = "";
@@ -274,11 +277,16 @@ public class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         visible = true;
+        if (pendingRecognition != null) {
+            Runnable result = pendingRecognition;
+            pendingRecognition = null;
+            result.run();
+        }
     }
 
     @Override protected void onStop() {
         visible = false;
-        if (recognitionDialog != null) recognitionDialog.dismiss();
+        if (recognitionDialog != null && !internalRecognition) recognitionDialog.dismiss();
         if (editor != null) { editor.foreground = false; editor.pause(); }
         super.onStop();
     }
@@ -649,6 +657,14 @@ public class MainActivity extends Activity {
             body.addView(sources, sourceMargin);
             body.addView(recent);
             recentSearches(keywords, recent);
+            keywords.addTextChangedListener(new android.text.TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(android.text.Editable s) {
+                    if (s.length() == 0) recentSearches(keywords, recent);
+                    else if (recent.getChildCount() > 0) recent.removeAllViews();
+                }
+            });
             note = hint();
             note.setPadding(0, dp(4), 0, dp(4));
             limitText(note, 3);
@@ -710,53 +726,152 @@ public class MainActivity extends Activity {
     }
 
     private void recognizeSong() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, RECOGNIZE_PERMISSION);
-            return;
-        }
         if (recognitionDialog != null) return;
-        if (service != null) service.pauseForPreview();
-        int request = ++recognitionRequest;
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("正在听歌")
-            .setMessage("请靠近正在播放音乐的设备。应用会录音约 9 秒，并把音频指纹发送给 Shazam 查询。")
+        android.media.AudioDeviceInfo wired = SongRecognition.wiredInput(this);
+        LinearLayout panel = column();
+        panel.setPadding(dp(18), dp(12), dp(18), 0);
+        AlertDialog choice = new AlertDialog.Builder(this).setTitle("听歌识曲").setView(panel)
             .setNegativeButton("取消", null).create();
+        String[] titles = {"手机内部声音", "外部声音"};
+        String[] hints = {"识别本机播放的音乐。系统会提示共享，只采集声音，不录画面。",
+            wired == null ? "用麦克风识别周围的音乐，接入有线或 USB 音源后可直接录入。"
+                : "已检测到有线或 USB 输入，将使用接入的音源。"};
+        for (int i = 0; i < 2; i++) {
+            boolean internal = i == 0;
+            LinearLayout option = column();
+            option.setPadding(dp(14), dp(11), dp(14), dp(12));
+            option.setBackground(touchBackground(PALE, 14));
+            option.addView(text(titles[i], 16, ACCENT, true));
+            TextView tip = text(hints[i], 13, MUTED, false);
+            tip.setPadding(0, dp(4), 0, 0);
+            option.addView(tip);
+            option.setFocusable(true);
+            option.setOnClickListener(v -> {
+                choice.dismiss();
+                internalRecognition = internal;
+                recognitionInput = internal ? null : wired;
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+                    requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, RECOGNIZE_PERMISSION);
+                else requestRecognition();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.bottomMargin = dp(9);
+            panel.addView(option, lp);
+        }
+        panel.addView(text("采集约 9 秒，仅向 Shazam 发送音频指纹，不保存录音。", 12, MUTED, false));
+        choice.show();
+    }
+
+    private void requestRecognition() {
+        if (!internalRecognition) { beginRecognition(null); return; }
+        try {
+            android.media.projection.MediaProjectionManager manager =
+                getSystemService(android.media.projection.MediaProjectionManager.class);
+            Intent consent = Build.VERSION.SDK_INT >= 34
+                ? manager.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+                : manager.createScreenCaptureIntent();
+            startActivityForResult(consent, RECOGNIZE_PLAYBACK);
+        } catch (RuntimeException e) { toast("无法请求系统内录授权。"); }
+    }
+
+    private void beginRecognition(Intent grant) {
+        if (recognitionDialog != null) return;
+        internalRecognition = grant != null;
+        android.media.AudioDeviceInfo input = recognitionInput;
+        if (!internalRecognition && service != null) service.pauseForPreview();
+        int request = ++recognitionRequest;
+        String title = internalRecognition ? "正在听手机内部声音" : input == null ? "正在听麦克风" : "正在听有线输入";
+        String tip = internalRecognition ? "请保持播放，可以切到其他应用，完成后回这里查看结果。"
+            : input == null ? "请靠近播放音乐的设备。" : "请保持音源连接并播放音乐。";
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(title)
+            .setNegativeButton("取消", null).setMessage(tip).create();
         recognitionDialog = dialog;
         dialog.setOnDismissListener(window -> {
-            if (recognitionDialog == dialog) {
-                recognitionDialog = null;
-                recognitionRequest++;
-            }
+            if (recognitionDialog == dialog) cancelRecognition();
         });
         dialog.show();
-        workers.execute(() -> {
-            try {
-                SongRecognition.Match found = SongRecognition.listen(() -> request != recognitionRequest,
-                    () -> onMain(() -> {
-                        if (request == recognitionRequest) dialog.setMessage("录音完成，正在识别歌曲…");
-                    }));
-                onMain(() -> {
-                    if (request != recognitionRequest) return;
-                    dialog.dismiss();
-                    if (found == null) {
-                        toast("这段声音没有识别出歌曲，可以靠近音源再试。");
-                        return;
-                    }
-                    new AlertDialog.Builder(this).setTitle(found.title)
-                        .setMessage(found.artist.isEmpty() ? "识别到这首歌曲。" : found.artist)
-                        .setPositiveButton("搜这首", (window, which) -> {
-                            query = found.artist.isEmpty() ? found.title : found.title + " " + found.artist;
-                            show(Page.SEARCH);
-                            search(query);
-                        }).setNegativeButton("关闭", null).show();
-                });
-            } catch (Exception error) {
-                onMain(() -> {
-                    if (request != recognitionRequest) return;
-                    dialog.dismiss();
-                    toast("识曲失败 · " + message(error));
-                });
+        long start = android.os.SystemClock.elapsedRealtime();
+        main.post(new Runnable() {
+            @Override public void run() {
+                if (request != recognitionRequest || !dialog.isShowing() || identifying) return;
+                long left = SongRecognition.SECONDS - (android.os.SystemClock.elapsedRealtime() - start) / 1000;
+                dialog.setMessage(tip + "\n\n" + (left > 0 ? "剩余约 " + left + " 秒" : "正在处理声音…"));
+                if (left > 0) main.postDelayed(this, 1000);
             }
         });
+        if (!internalRecognition) {
+            workers.execute(() -> {
+                try {
+                    short[] audio = SongRecognition.capture(null, input, () -> request != recognitionRequest);
+                    onMain(() -> identifying(request));
+                    SongRecognition.Match match = SongRecognition.recognize(audio, () -> request != recognitionRequest);
+                    onMain(() -> finishRecognition(request, match, null));
+                } catch (Exception e) { onMain(() -> finishRecognition(request, null, message(e))); }
+            });
+            return;
+        }
+        android.os.ResultReceiver receiver = new android.os.ResultReceiver(main) {
+            @Override protected void onReceiveResult(int code, Bundle data) {
+                if (dead || request != recognitionRequest) return;
+                if (code != RecognitionService.READY || data.getString("uri") == null) {
+                    finishRecognition(request, null, data.getString("error"));
+                    return;
+                }
+                identifying(request);
+                workers.execute(() -> {
+                    try {
+                        SongRecognition.Match match = SongRecognition.lookup(data.getString("uri"), data.getInt("ms"),
+                            () -> request != recognitionRequest);
+                        onMain(() -> finishRecognition(request, match, null));
+                    } catch (Exception e) { onMain(() -> finishRecognition(request, null, message(e))); }
+                });
+            }
+        };
+        try {
+            startForegroundService(new Intent(this, RecognitionService.class)
+                .putExtra("grant", grant).putExtra("receiver", receiver));
+        } catch (RuntimeException e) { finishRecognition(request, null, "系统未允许内录，请在前台重新尝试。"); }
+    }
+
+    private void identifying(int request) {
+        if (request != recognitionRequest || recognitionDialog == null) return;
+        identifying = true;
+        recognitionDialog.setMessage("录音完成，正在识别歌曲…");
+    }
+
+    private void cancelRecognition() {
+        recognitionRequest++;
+        if (internalRecognition && !identifying) stopService(new Intent(this, RecognitionService.class));
+        identifying = false;
+        recognitionDialog = null;
+    }
+
+    private void finishRecognition(int request, SongRecognition.Match found, String error) {
+        if (request != recognitionRequest || recognitionDialog == null) return;
+        AlertDialog dialog = recognitionDialog;
+        recognitionDialog = null;
+        identifying = false;
+        recognitionRequest++;
+        dialog.dismiss();
+        Runnable result = () -> {
+            if (dead || isFinishing()) return;
+            if (found == null) {
+                new AlertDialog.Builder(this).setTitle("未识别到歌曲")
+                    .setMessage(error != null ? error : "请在音乐最清晰的部分再试一次。")
+                    .setPositiveButton("重新识曲", (d,i) -> recognizeSong())
+                    .setNegativeButton("关闭", null).show();
+                return;
+            }
+            new AlertDialog.Builder(this).setTitle(found.title)
+                .setMessage(found.artist.isEmpty() ? "识别到这首歌曲。" : found.artist)
+                .setPositiveButton("搜这首", (window, which) -> {
+                    query = found.artist.isEmpty() ? found.title : found.title + " " + found.artist;
+                    show(Page.SEARCH);
+                    search(query);
+                }).setNegativeButton("关闭", null).show();
+        };
+        if (visible) result.run();
+        else pendingRecognition = result;
     }
 
     private void showSources() {
@@ -806,24 +921,45 @@ public class MainActivity extends Activity {
 
     private void recentSearches(EditText keywords, LinearLayout recent) {
         recent.removeAllViews();
-        if (!query.isEmpty()) return;
+        if (keywords.length() != 0) return;
         List<String> terms = SearchHistory.read(this);
         if (terms.isEmpty()) return;
-        android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(this);
-        strip.setHorizontalScrollBarEnabled(false);
-        LinearLayout chips = row();
-        chips.setPadding(0, dp(8), 0, 0);
-        chips.addView(text("最近  ", 13, MUTED, false));
+        recent.setPadding(0, dp(8), 0, 0);
+        TextView label = text("最近搜索", 13, MUTED, false);
+        label.setPadding(dp(5), dp(4), 0, dp(4));
+        recent.addView(label);
+        LinearLayout list = column();
+        list.setBackground(round(Color.WHITE, 14));
+        recent.addView(list);
         for (String term : terms.subList(0, Math.min(6, terms.size()))) {
-            Button chip = button(term, false, () -> repeatSearch(keywords, term));
-            chip.setMaxWidth(dp(150));
-            limitText(chip, 1);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.rightMargin = dp(6);
-            chips.addView(chip, lp);
+            if (list.getChildCount() > 0) list.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+            LinearLayout line = row();
+            TextView name = text(term, 15, INK, false);
+            name.setPadding(dp(14), dp(10), dp(4), dp(10));
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            name.setMinHeight(dp(46));
+            limitText(name, 2);
+            name.setBackground(touchBackground(Color.TRANSPARENT, 10));
+            name.setOnClickListener(v -> repeatSearch(keywords, term));
+            line.addView(name, weighted(1));
+            Button remove = button("×", false, () -> {
+                List<String> saved = SearchHistory.read(this);
+                saved.remove(term);
+                SearchHistory.save(this, saved);
+                recentSearches(keywords, recent);
+            });
+            remove.setTextSize(20);
+            remove.setTextColor(MUTED);
+            remove.setContentDescription("删除搜索记录 " + term);
+            remove.setBackground(touchBackground(Color.TRANSPARENT, 10));
+            line.addView(remove, new LinearLayout.LayoutParams(dp(46), dp(46)));
+            list.addView(line);
         }
-        strip.addView(chips);
-        recent.addView(strip);
+        if (terms.size() > 6) {
+            Button all = button("查看全部 " + terms.size() + " 条记录", false, () -> showSearchHistory(keywords, recent));
+            all.setBackground(touchBackground(Color.TRANSPARENT, 10));
+            list.addView(all);
+        }
     }
 
     private void showSearchHistory(EditText keywords, LinearLayout recent) {
@@ -2346,6 +2482,11 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == RECOGNIZE_PLAYBACK) {
+            if (resultCode == RESULT_OK && data != null) beginRecognition(data);
+            else toast("已取消手机内录。");
+            return;
+        }
         if (requestCode == PICK_VIDEO) {
             if (resultCode == RESULT_OK && data != null) showVideo(data.getData());
             return;
@@ -3838,8 +3979,8 @@ public class MainActivity extends Activity {
         super.onRequestPermissionsResult(code, names, result);
         if (code == PERMISSION && hasLibraryView()) show(page);
         if (code == RECOGNIZE_PERMISSION) {
-            if (result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED) recognizeSong();
-            else toast("听歌识曲需要麦克风权限。");
+            if (result.length > 0 && result[0] == PackageManager.PERMISSION_GRANTED) requestRecognition();
+            else toast("听歌识曲需要系统录音权限。");
         }
     }
 
@@ -3854,6 +3995,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         dead = true;
+        if (recognitionDialog != null) {
+            recognitionDialog.dismiss();
+            cancelRecognition();
+        }
         if (editor != null) editor.close();
         if (mixDialog != null) mixDialog.dismiss();
         if (downloads != null) downloads.sheet.dismiss();
