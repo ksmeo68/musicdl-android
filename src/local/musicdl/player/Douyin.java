@@ -17,6 +17,7 @@ final class Douyin {
         "(?i)(?<![a-z0-9_.@/-])(?:https?://)?((?:v|www|m)\\.)?((?:ies)?douyin\\.com)/"
         + "([a-z0-9_/?=&%+.#~-]+)");
     private static final Pattern ID = Pattern.compile("(?i)^(?:share/)?video/([1-9][0-9]{14,19})(?=/|[?#]|$)");
+    private static final Pattern SOUND = Pattern.compile("(?i)^(?:share/)?music/([1-9][0-9]{14,19})(?=/|[?#]|$)");
     private static final Pattern MODAL = Pattern.compile("(?i)[?&]modal_id=([1-9][0-9]{14,19})(?=&|#|$)");
     private static final Pattern SHORT = Pattern.compile("^([a-zA-Z0-9_-]{4,64})(?=/|[?#]|$)");
     private static final Pattern DATA = Pattern.compile("(?:window\\.)?_ROUTER_DATA\\s*=\\s*\\{");
@@ -27,7 +28,7 @@ final class Douyin {
     static boolean matches(String text) { return DOMAIN.matcher(text).find(); }
 
     static String reference(String text) throws IOException {
-        Matcher m = LINK.matcher(text);
+        Matcher m = LINK.matcher(text.replace("\\://", "://"));
         while (m.find()) {
             String path = m.group(3);
             if ("v.".equalsIgnoreCase(m.group(1))) {
@@ -36,15 +37,18 @@ final class Douyin {
                     return "https://v.douyin.com/" + token.group(1) + "/";
                 continue;
             }
+            Matcher sound = SOUND.matcher(path);
+            if (sound.find()) return "music/" + sound.group(1);
             Matcher id = ID.matcher(path);
             if (id.find()) return id.group(1);
             Matcher modal = MODAL.matcher(path);
             if (modal.find()) return modal.group(1);
         }
-        throw new IOException("请粘贴抖音单条视频链接，暂不支持主页、图文和直播。");
+        throw new IOException("请粘贴抖音原声或单条视频链接，暂不支持主页、图文和直播。");
     }
 
     static String page(String ref) {
+        if (ref.startsWith("music/")) return "https://www.douyin.com/" + ref;
         return ref.startsWith("https://v.douyin.com/") ? ref : "https://www.douyin.com/video/" + ref;
     }
 
@@ -98,7 +102,7 @@ final class Douyin {
         try {
             String id = reference(c.getURL().toString());
             if (!id.startsWith("https://")) return id;
-            throw new IOException("短链接未定位到视频，请复制完整视频链接。");
+            throw new IOException("短链接未定位到原声或视频，请复制完整链接。");
         } finally { c.disconnect(); }
     }
 
@@ -111,8 +115,44 @@ final class Douyin {
         }
     }
 
+    static boolean isSound(MusicSources.Track track) {
+        return track.source == MusicSources.Source.DOUYIN && track.id.startsWith("music/");
+    }
+
+    private static Result sound(String ref) throws IOException {
+        String id = ref.substring("music/".length());
+        if (!id.matches("[1-9][0-9]{14,19}")) throw new IOException("抖音原声编号无效。");
+        HttpURLConnection c = open(HOME + "web/api/v2/music/info/?music_id=" + id, headers(), false);
+        try (InputStream in = c.getInputStream(); ByteArrayOutputStream body = new ByteArrayOutputStream()) {
+            byte[] b = new byte[8192];
+            for (int n; (n = in.read(b)) != -1;) {
+                if (body.size() + n > 1024 * 1024) throw new IOException("抖音原声信息过大。");
+                body.write(b, 0, n);
+            }
+            return parseSound(id, new String(body.toByteArray(), StandardCharsets.UTF_8));
+        } finally { c.disconnect(); }
+    }
+
+    static Result parseSound(String id, String json) throws IOException {
+        try {
+            JSONObject response = new JSONObject(json);
+            JSONObject info = response.optJSONObject("music_info");
+            if (response.optInt("status_code", -1) != 0 || info == null || info.optInt("status", 1) != 1)
+                throw new IOException("抖音暂未提供这条原声的信息，请在抖音查看。");
+            if (!id.equals(info.optString("mid", ""))) throw new IOException("抖音原声编号与分享链接不符。");
+            String title = clean(info.optString("title", ""), 100);
+            String author = clean(info.optString("author", ""), 48);
+            if (title.isEmpty()) title = author.isEmpty() ? "抖音原声 " + id : "@" + author + "创作的原声";
+            int seconds = (int)Math.min(86400, Math.max(0, info.optLong("duration")));
+            // Music pages identify a sound, not a video or an authorized media file.
+            return new Result(new MusicSources.Track(MusicSources.Source.DOUYIN, "music/" + id,
+                    title, author, seconds, "", "抖音原声", ""), null);
+        } catch (JSONException e) { throw new IOException("暂时读不到抖音原声信息，请稍后重试。", e); }
+    }
+
     static Result lookup(String ref) throws IOException {
         String id = expand(ref);
+        if (id.startsWith("music/")) return sound(id);
         if (!id.matches("[1-9][0-9]{14,19}")) throw new IOException("抖音作品编号无效。");
         HttpURLConnection c = open(HOME + "share/video/" + id + "/", headers(), false);
         try (InputStream in = c.getInputStream(); ByteArrayOutputStream body = new ByteArrayOutputStream()) {

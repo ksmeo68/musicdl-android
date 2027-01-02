@@ -46,9 +46,15 @@ public final class DouyinCheck extends Instrumentation {
                     public boolean usingProxy() { return false; }
                     public int getResponseCode() { return url.getHost().equals("v.douyin.com") ? 302 : 200; }
                     public String getHeaderField(String k) {
-                        return "Location".equalsIgnoreCase(k) ? "https://www.iesdouyin.com/share/video/"+ID+"/?x=y" : null;
+                        String kind=url.getPath().equals("/SoundTest/") ? "music" : "video";
+                        return "Location".equalsIgnoreCase(k) ? "https://www.iesdouyin.com/share/"+kind+"/"+ID+"/?x=y" : null;
                     }
                     public InputStream getInputStream() throws IOException {
+                        if (url.getPath().equals("/web/api/v2/music/info/") && url.getQuery().equals("music_id="+ID)) {
+                            String json="{\"status_code\":0,\"music_info\":{\"mid\":\""+ID+"\",\"title\":\"Test sound\","
+                                + "\"author\":\"Example\",\"duration\":34,\"status\":1}}";
+                            return new ByteArrayInputStream(json.getBytes(StandardCharsets.UTF_8));
+                        }
                         if(url.getPath().equals("/share/video/"+ID+"/"))
                             return new ByteArrayInputStream(PAGE.getBytes(StandardCharsets.UTF_8));
                         if(url.getPath().equals("/fixture.mp4")) return getContext().getAssets().open("tone.mp4");
@@ -64,10 +70,36 @@ public final class DouyinCheck extends Instrumentation {
         try {
             check(android.os.Build.PRODUCT.startsWith("sdk_"));
             Class<?> dy=type("Douyin");
+            if(args.containsKey("share")) {
+                String text=new String(android.util.Base64.decode(args.getString("share"),android.util.Base64.URL_SAFE),StandardCharsets.UTF_8);
+                Context ctx=getTargetContext();
+                String before=ctx.getSharedPreferences("search-history",0).getString("terms",null);
+                android.app.Activity activity=startActivitySync(new android.content.Intent()
+                    .setClassName(ctx,"local.musicdl.player.MainActivity").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+                try {
+                    Method search=activity.getClass().getDeclaredMethod("search",String.class);
+                    search.setAccessible(true);
+                    runOnMainSync(()->{
+                        try { search.invoke(activity,text); } catch(Exception e){throw new RuntimeException(e);}
+                    });
+                    for(int i=0;i<210 && (Integer)field(activity,"searchesRemaining")!=0;i++) {
+                        android.os.SystemClock.sleep(150);
+                        waitForIdleSync();
+                    }
+                    List<?> hits=(List<?>)field(activity,"tracks");
+                    if(hits.size()!=1) throw new AssertionError(field(activity,"failures"));
+                    Object t=hits.get(0);
+                    check((Boolean)call(dy,"isSound",t));
+                    check(java.util.Objects.equals(before,ctx.getSharedPreferences("search-history",0).getString("terms",null)));
+                    r.putString("sound",field(t,"title")+" / "+field(t,"artist")+" / "+field(t,"seconds")+"s / "+field(t,"id"));
+                    r.putString("ui",((android.widget.TextView)field(activity,"note")).getText().toString());
+                } finally {runOnMainSync(activity::finish);}
+                finish(-1,r);return;
+            }
             if(args.containsKey("metadata")) {
                 Object info=call(dy,"lookup",call(dy,"reference",args.getString("metadata")));
                 r.putString("id",field(field(info,"track"),"id").toString());
-                r.putInt("urls",((List<?>)field(field(info,"video"),"urls")).size());
+                if(field(info,"video")!=null) r.putInt("urls",((List<?>)field(field(info,"video"),"urls")).size());
                 finish(-1,r); return;
             }
             check(ID.equals(call(dy,"reference","https://www.douyin.com/video/"+ID+"?a=b")));
@@ -97,6 +129,20 @@ public final class DouyinCheck extends Instrumentation {
             Object platform=null;
             for(Object option:type("MusicSources$Source").getEnumConstants()) if ("DOUYIN".equals(option.toString())) platform=option;
             check(platform.toString().equals("DOUYIN"));
+            String keySound="music/"+ID;
+            String share="5- @测试创作的原声 >> https\\://v.douyin.com/SoundTest/ 1@example.com :5pm";
+            check(keySound.equals(call(dy,"reference","https://www.douyin.com/music/"+ID+"?modal_id="+ID)));
+            check(keySound.equals(call(dy,"reference","https://www.iesdouyin.com/share/music/"+ID+"/")));
+            check(("https://www.douyin.com/music/"+ID).equals(call(dy,"page",keySound)));
+            Object sound=((List<?>)call(type("MusicSources"),"search",platform,share)).get(0);
+            check(keySound.equals(field(sound,"id")) && "Test sound".equals(field(sound,"title")));
+            check("Example".equals(field(sound,"artist")) && field(sound,"seconds").equals(34));
+            for(String invalid:new String[]{"{}","{\"status_code\":0,\"music_info\":{\"mid\":\"999\"}}",
+                    "{\"status_code\":0,\"music_info\":{\"mid\":\""+ID+"\",\"status\":0}}"}) {
+                try {call(dy,"parseSound",ID,invalid); throw new AssertionError();}
+                catch(InvocationTargetException e){check(e.getCause() instanceof IOException);}
+            }
+            r.putString("sound","PASS escaped link, redirect, full URLs, metadata and ID validation");
             String text="复制打开抖音 #演示 https://v.douyin.com/Ab-_0123/ 01/01";
             Object track=((List<?>)call(type("MusicSources"),"search",platform,text)).get(0);
             check(ID.equals(field(track,"id")) && "Fixture".equals(field(track,"title")));

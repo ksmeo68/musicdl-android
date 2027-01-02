@@ -295,7 +295,10 @@ final class MusicSources {
 
     static Media resolve(Track track) throws Exception {
         if (track.source == Source.SODA) return Soda.download(track);
-        if (track.source == Source.DOUYIN) return Douyin.lookup(track.id).video;
+        if (track.source == Source.DOUYIN) {
+            if (Douyin.isSound(track)) throw new IOException("这是抖音原声页，请在抖音查看。");
+            return Douyin.lookup(track.id).video;
+        }
         if (track.source == Source.VIDEO) throw new IOException("请重新选择本机视频。");
         if (track.source == Source.DESKTOP) return DesktopSources.resolve(track);
         if (track.source == Source.PHONE) {

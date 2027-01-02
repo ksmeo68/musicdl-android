@@ -1034,7 +1034,7 @@ public class MainActivity extends Activity {
         if (!share && !isBiliLink) for (DesktopSources.Option source : extraSources) if (extraEnabled.contains(source.id)) extras.add(source);
         String token = desktopConnected ? desktopToken : "";
         searchesRemaining = local.size() + extras.size();
-        searchHint = soda ? "正在读取汽水音乐分享…" : douyin ? "正在定位抖音视频…" : "正在搜索…";
+        searchHint = soda ? "正在读取汽水音乐分享…" : douyin ? "正在读取抖音分享…" : "正在搜索…";
         previewHint = "";
         renderSearch();
         for (MusicSources.Source source : local) searchWorkers.execute(() -> {
@@ -1122,8 +1122,9 @@ public class MainActivity extends Activity {
     private void renderSearch() {
         boolean showDetails = failures.size() > 1;
         boolean dy = !Soda.matches(query) && Douyin.matches(query) && searchesRemaining == 0;
+        boolean soundPage = dy && !tracks.isEmpty() && Douyin.isSound(tracks.get(0));
         String status = dy && !tracks.isEmpty() && tracks.get(0).source == MusicSources.Source.DOUYIN
-            ? "视频原声 · 仅保存自有或获准下载的内容" : searchHint;
+            ? (soundPage ? "抖音原声 · 点标题在抖音查看" : "视频原声 · 仅保存自有或获准下载的内容") : searchHint;
         if (sodaPage != null && !sodaPage.isEmpty()) status += " · 汽水曲库";
         if ((Soda.matches(query) || sodaPage != null) && !tracks.isEmpty()
                 && tracks.stream().allMatch(t -> t.source == MusicSources.Source.SODA))
@@ -1145,6 +1146,15 @@ public class MainActivity extends Activity {
         results.removeAllViews();
         for (MusicSources.Track item : tracks) {
             LinearLayout entry = row();
+            if (Douyin.isSound(item)) {
+                entry.setOnClickListener(v -> openSound(item));
+                entry.setFocusable(true);
+                entry.addView(glyph(Shape.LINK, 19, ACCENT), new LinearLayout.LayoutParams(dp(42), dp(42)));
+                entry.addView(trackText(item.title, item.byline()), new LinearLayout.LayoutParams(0, -2, 1));
+                entry.addView(button("打开抖音", false, () -> openSound(item)));
+                addResultRow(entry);
+                continue;
+            }
             boolean sodaTrack = item.source == MusicSources.Source.SODA;
             ImageButton listen = iconButton(sodaTrack ? Shape.LINK : Shape.PLAY,
                 sodaTrack ? "在汽水打开" : selected == item ? "重新试听" : "试听", 19, ACCENT, () -> preview(item));
@@ -1181,7 +1191,7 @@ public class MainActivity extends Activity {
             actions.addView(more, weighted(1));
             addResultRow(actions);
         }
-        if (dy) {
+        if (dy && !soundPage) {
             LinearLayout actions = row();
             if (tracks.isEmpty()) {
                 try {
@@ -1191,6 +1201,15 @@ public class MainActivity extends Activity {
             }
             actions.addView(button("从已保存的视频提取", false, this::pickVideo), weighted(1));
             addResultRow(actions);
+        }
+    }
+
+    private void openSound(MusicSources.Track item) {
+        Uri uri = Uri.parse(item.page());
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri).setPackage("com.ss.android.ugc.aweme"));
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            openPage(item.page());
         }
     }
 
