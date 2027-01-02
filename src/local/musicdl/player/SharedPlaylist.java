@@ -89,7 +89,7 @@ final class SharedPlaylist {
     }
 
     static boolean validKey(String key) {
-        return key != null && key.matches("DOUYIN:[1-9][0-9]{14,19}|BILI:BV[A-Za-z0-9]{10}(?::p[1-9][0-9]{0,7})?|KUWO:[0-9]{1,20}|KUGOU:[0-9a-fA-F]{32}|(?:PHONE|DESKTOP):[0-9a-f]{24}");
+        return key != null && key.matches("(?:SODA|DOUYIN):[1-9][0-9]{14,19}|BILI:BV[A-Za-z0-9]{10}(?::p[1-9][0-9]{0,7})?|KUWO:[0-9]{1,20}|KUGOU:[0-9a-fA-F]{32}|(?:PHONE|DESKTOP):[0-9a-f]{24}");
     }
 
     static String clean(String text, int max) {

@@ -8,4 +8,5 @@
     <instrumentation android:name=".DownloadCheck" android:targetPackage="local.musicdl.player"/>
     <instrumentation android:name=".MixCheck" android:targetPackage="local.musicdl.player"/>
     <instrumentation android:name=".DouyinCheck" android:targetPackage="local.musicdl.player"/>
+    <instrumentation android:name=".SodaCheck" android:targetPackage="local.musicdl.player"/>
 </manifest>

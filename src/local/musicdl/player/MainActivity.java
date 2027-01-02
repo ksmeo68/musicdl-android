@@ -131,7 +131,7 @@ public class MainActivity extends Activity {
     private volatile int previewRequest;
     private int searchesRemaining;
     private String query = "";
-    private String searchHint = "支持抖音分享文案、B 站视频链接或 BV 号。";
+    private String searchHint = "支持汽水音乐、抖音、B 站分享链接或 BV 号。";
     private static final int PICK_VIDEO = 23;
     private String previewHint = "";
     private String localError;
@@ -872,27 +872,30 @@ public class MainActivity extends Activity {
 
     private void search(String text) {
         if (text.length() > 8192) { note.setText("分享文字太长，请仅粘贴链接。"); return; }
-        boolean douyin = Douyin.matches(text);
-        boolean isBiliLink = !douyin && MusicSources.isBiliReference(text);
-        if (text.isEmpty() || (!douyin && !isBiliLink && enabled.isEmpty() && extraEnabled.isEmpty())) {
-            note.setText(text.isEmpty() ? "请输入歌名、抖音或 B 站链接。" : "至少选择一个搜索来源。");
+        boolean soda = Soda.matches(text);
+        boolean douyin = !soda && Douyin.matches(text);
+        boolean share = soda || douyin;
+        boolean isBiliLink = !share && MusicSources.isBiliReference(text);
+        if (text.isEmpty() || (!share && !isBiliLink && enabled.isEmpty() && extraEnabled.isEmpty())) {
+            note.setText(text.isEmpty() ? "请输入歌名或分享链接。" : "至少选择一个搜索来源。");
             return;
         }
-        if (!douyin && text.length() > 330) { note.setText("链接或关键词太长。"); return; }
-        if (!douyin) SearchHistory.remember(this, text);
+        if (!share && text.length() > 330) { note.setText("链接或关键词太长。"); return; }
+        if (!share) SearchHistory.remember(this, text);
         recentTerms.removeAllViews();
         query = text;
         int id = ++searchRequest;
         tracks.clear();
         failures.clear();
-        EnumSet<MusicSources.Source> local = douyin ? EnumSet.of(MusicSources.Source.DOUYIN) : isBiliLink
+        EnumSet<MusicSources.Source> local = soda ? EnumSet.of(MusicSources.Source.SODA)
+            : douyin ? EnumSet.of(MusicSources.Source.DOUYIN) : isBiliLink
             ? EnumSet.of(MusicSources.Source.BILI) : EnumSet.copyOf(enabled);
         List<DesktopSources.Option> extras = new ArrayList<>();
-        if (!douyin && !isBiliLink) for (DesktopSources.Option source : extraSources) if (extraEnabled.contains(source.id)) extras.add(source);
+        if (!share && !isBiliLink) for (DesktopSources.Option source : extraSources) if (extraEnabled.contains(source.id)) extras.add(source);
         String token = desktopConnected ? desktopToken : "";
         searchesRemaining = local.size() + extras.size();
-        searchHint = douyin ? "正在定位抖音视频…" : "正在搜索…";
-        if (douyin) previewHint = "";
+        searchHint = soda ? "正在读取汽水音乐分享…" : douyin ? "正在定位抖音视频…" : "正在搜索…";
+        previewHint = "";
         renderSearch();
         for (MusicSources.Source source : local) searchWorkers.execute(() -> {
             if (searchRequest != id) return;
@@ -916,6 +919,7 @@ public class MainActivity extends Activity {
     }
 
     private List<MusicSources.Track> searchExtra(DesktopSources.Option source, String text, String token) throws Exception {
+        if (Soda.CLIENT.equals(source.id)) return PhoneSources.search(getApplicationContext(), source, text);
         try {
             List<MusicSources.Track> found = PhoneSources.search(getApplicationContext(), source, text);
             if (!found.isEmpty() || token.isEmpty()) return found;
@@ -938,9 +942,12 @@ public class MainActivity extends Activity {
 
     private void renderSearch() {
         boolean showDetails = failures.size() > 1;
-        boolean dy = Douyin.matches(query) && searchesRemaining == 0;
+        boolean dy = !Soda.matches(query) && Douyin.matches(query) && searchesRemaining == 0;
         String status = dy && !tracks.isEmpty() && tracks.get(0).source == MusicSources.Source.DOUYIN
             ? "视频原声 · 仅保存自有或获准下载的内容" : searchHint;
+        if (Soda.matches(query) && !tracks.isEmpty()) status += " · 点歌名在汽水打开，下载前核对权限";
+        if (tracks.stream().anyMatch(t -> t.source == MusicSources.Source.SODA && t.label.contains(" · ")))
+            status += "\n汽水全站搜索暂不可用，显示公开歌单和最近打开的匹配项。";
         if (repairJob != null) status = "正在补选「" + repairJob.list.songs.get(repairIndex).title
             + "」· 选好后点下载\n" + status;
         if (showDetails) status += "\n" + failures.size() + " 个来源未返回结果 · 点此查看";
@@ -956,7 +963,9 @@ public class MainActivity extends Activity {
         results.removeAllViews();
         for (MusicSources.Track item : tracks) {
             LinearLayout entry = row();
-            ImageButton listen = iconButton(Shape.PLAY, selected == item ? "重新试听" : "试听", 19, ACCENT, () -> preview(item));
+            boolean sodaTrack = item.source == MusicSources.Source.SODA;
+            ImageButton listen = iconButton(sodaTrack ? Shape.LINK : Shape.PLAY,
+                sodaTrack ? "在汽水打开" : selected == item ? "重新试听" : "试听", 19, ACCENT, () -> preview(item));
             listen.setBackground(touchBackground(selected == item ? TINT : PALE, 10));
             entry.addView(listen, new LinearLayout.LayoutParams(dp(42), dp(42)));
             LinearLayout title = trackText(item.title, item.byline());
@@ -969,11 +978,15 @@ public class MainActivity extends Activity {
             boolean saved = !pending && getSharedPreferences("downloads", MODE_PRIVATE).contains(key(item));
             if (saved) title.addView(text("下载过 · 可加入其他歌单", 11, ACCENT, false));
             ImageButton save = iconButton(pending ? Shape.MORE : Shape.DOWNLOAD,
-                pending ? "查看下载任务" : saved ? "加入其他歌单" : "下载", 19, pending || saved ? ACCENT : INK,
-                () -> { if (pending) showDownloads(); else download(item); });
+                pending ? "查看下载任务" : saved ? "加入其他歌单" : sodaTrack ? "检查汽水下载权限" : "下载", 19, pending || saved ? ACCENT : INK,
+                () -> {
+                    if (pending) showDownloads();
+                    else if (sodaTrack && !saved) checkSodaDownload(item);
+                    else download(item);
+                });
             if (pending) save.setBackground(touchBackground(TINT, 16));
             entry.addView(save, new LinearLayout.LayoutParams(dp(41), dp(48)));
-            if (!item.page().isEmpty()) {
+            if (!sodaTrack && !item.page().isEmpty()) {
                 ImageButton source = iconButton(Shape.LINK, "打开来源", 17, MUTED, () -> openPage(item.page()));
                 entry.addView(source, new LinearLayout.LayoutParams(dp(41), dp(48)));
             }
@@ -1026,6 +1039,7 @@ public class MainActivity extends Activity {
     }
 
     private void preview(MusicSources.Track track) {
+        if (track.source == MusicSources.Source.SODA) { openPage(track.page()); return; }
         selected = track;
         playable = null;
         if (preparedAudio != null) { preparedAudio.release(); preparedAudio = null; }
@@ -1070,6 +1084,28 @@ public class MainActivity extends Activity {
                     if (page == Page.SEARCH) renderSearch();
                 });
             }
+        });
+    }
+
+    private void checkSodaDownload(MusicSources.Track track) {
+        int request = ++previewRequest;
+        previewHint = "正在核对汽水下载权限…";
+        renderSearch();
+        workers.execute(() -> {
+            String problem = "";
+            try { Soda.download(track); }
+            catch (Exception e) { problem = message(e); }
+            String result = problem;
+            onMain(() -> {
+                if (request != previewRequest || !tracks.contains(track)) return;
+                previewHint = "";
+                if (!visible || page != Page.SEARCH) return;
+                renderSearch();
+                if (result.isEmpty()) download(track);
+                else new AlertDialog.Builder(this).setTitle(track.title).setMessage(result)
+                    .setPositiveButton("在汽水打开", (d,i) -> openPage(track.page()))
+                    .setNegativeButton("关闭",null).show();
+            });
         });
     }
 

@@ -76,7 +76,7 @@ final class AudioTransfer {
             long written = 0;
             // A share may point to a multi-hour video. Leave room for extraction and saving.
             long budget = douyin ? Math.max(0, file.getUsableSpace() - 64L*1024*1024) / 2 : Long.MAX_VALUE;
-            if (expectedBytes > budget) throw new IOException("空间不足以暂存这条视频并提取原声。");
+            if (expectedBytes > budget) throw new IOException("空间不足，无法暂存并保存音频。");
             progress.bytes(0, expectedBytes);
             try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(file)) {
                 byte[] buffer = new byte[64 * 1024];
@@ -85,7 +85,7 @@ final class AudioTransfer {
                     check(cancelled, deadline);
                     out.write(buffer, 0, count);
                     written += count;
-                    if (written > budget) throw new IOException("空间不足以暂存这条视频并提取原声。");
+                    if (written > budget) throw new IOException("空间不足，无法暂存并保存音频。");
                     progress.bytes(written, expectedBytes);
                 }
             }

@@ -48,6 +48,11 @@ final class PreviewAudio {
 
     private static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken,
                                      boolean allowPreview, TransferProgress progress) throws Exception {
+        if (track.source == MusicSources.Source.SODA) {
+            checkCancelled(cancelled);
+            progress.stage("正在核对汽水下载权限…");
+            return load(MusicSources.resolve(track), directory, cancelled, false, progress, true);
+        }
         if (track.source == MusicSources.Source.DOUYIN) {
             checkCancelled(cancelled);
             progress.stage("正在获取抖音视频…");
@@ -124,7 +129,7 @@ final class PreviewAudio {
             if (extractAudio) incoming = File.createTempFile("musicdl-stream-", ".mp4", directory);
             File transfer = incoming;
             AudioTransfer.fetch(media, transfer, cancelled, progress, douyin, () -> {
-                if (douyin) progress.finishing("正在提取视频原声…");
+                if (douyin && extractAudio) progress.finishing("正在提取视频原声…");
                 if (extractAudio) copyAacTrack(transfer, file, cancelled);
                 validate(file, media);
             });
@@ -294,7 +299,9 @@ final class PreviewAudio {
                 String mime = format.getString(MediaFormat.KEY_MIME);
                 if (mime == null || !mime.startsWith("audio/")) continue;
                 extractor.selectTrack(i);
-                hasSamples = extractor.getSampleTrackIndex() == i && extractor.getSampleTime() >= 0;
+                // Encoder priming can give a valid first AAC sample a negative timestamp.
+                hasSamples = extractor.getSampleTrackIndex() == i && extractor.getSampleSize() > 0
+                    && (extractor.getSampleFlags() & MediaExtractor.SAMPLE_FLAG_ENCRYPTED) == 0;
                 if (format.containsKey(MediaFormat.KEY_DURATION))
                     durationMillis = format.getLong(MediaFormat.KEY_DURATION) / 1000;
                 if (hasSamples) { detectedMime = mime; break; }

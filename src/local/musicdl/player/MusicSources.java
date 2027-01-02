@@ -34,6 +34,7 @@ final class MusicSources {
     enum Source {
         BILI("哔哩哔哩", "https://www.bilibili.com/"),
         DOUYIN("抖音", "https://www.douyin.com/"), VIDEO("本机视频", ""),
+        SODA("汽水音乐", "https://music.douyin.com/"),
         KUGOU("酷狗音乐", "https://www.kugou.com/"),
         KUWO("酷我音乐", "https://www.kuwo.cn/"), DESKTOP("电脑来源", ""), PHONE("手机来源", "");
         final String label;
@@ -89,6 +90,7 @@ final class MusicSources {
                 + (kugouPaid ? " · 酷狗标注付费" : "");
         }
         String page() {
+            if (source == Source.SODA) return Soda.page(id);
             if (source == Source.DOUYIN) return Douyin.page(id);
             if (source == Source.VIDEO) return "";
             if (source == Source.DESKTOP || source == Source.PHONE) return link;
@@ -134,6 +136,7 @@ final class MusicSources {
     }
 
     static List<Track> search(Source source, String query) throws Exception {
+        if (source == Source.SODA) return Soda.search(query);
         if (source == Source.DOUYIN) return Collections.singletonList(Douyin.lookup(Douyin.reference(query)).track);
         if (source == Source.VIDEO) throw new IOException("请在手机上选择视频。");
         JSONArray entries;
@@ -291,6 +294,7 @@ final class MusicSources {
     }
 
     static Media resolve(Track track) throws Exception {
+        if (track.source == Source.SODA) return Soda.download(track);
         if (track.source == Source.DOUYIN) return Douyin.lookup(track.id).video;
         if (track.source == Source.VIDEO) throw new IOException("请重新选择本机视频。");
         if (track.source == Source.DESKTOP) return DesktopSources.resolve(track);

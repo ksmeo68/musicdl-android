@@ -39,6 +39,7 @@ final class PhoneSources {
     }
 
     static List<MusicSources.Track> search(Context context, DesktopSources.Option source, String query) throws Exception {
+        if (Soda.CLIENT.equals(source.id)) return Soda.search(query);
         JSONObject result;
         try {
             result = new JSONObject(adapter(context).callAttr("search", source.id, query).toString());
