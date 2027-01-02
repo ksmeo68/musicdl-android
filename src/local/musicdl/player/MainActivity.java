@@ -130,6 +130,8 @@ public class MainActivity extends Activity {
     private Button sourceChoice;
     private volatile int previewRequest;
     private int searchesRemaining;
+    private Soda.Page sodaPage;
+    private boolean loadingSoda;
     private String query = "";
     private String searchHint = "支持汽水音乐、抖音、B 站分享链接或 BV 号。";
     private static final int PICK_VIDEO = 23;
@@ -885,6 +887,8 @@ public class MainActivity extends Activity {
         recentTerms.removeAllViews();
         query = text;
         int id = ++searchRequest;
+        sodaPage = null;
+        loadingSoda = false;
         tracks.clear();
         failures.clear();
         EnumSet<MusicSources.Source> local = soda ? EnumSet.of(MusicSources.Source.SODA)
@@ -931,6 +935,10 @@ public class MainActivity extends Activity {
 
     private void addResults(int request, List<MusicSources.Track> found, String error) {
         if (request != searchRequest) return;
+        if (found instanceof Soda.Page) {
+            sodaPage = (Soda.Page)found;
+            if (found.isEmpty()) error = "汽水音乐 · 曲库里没有匹配歌曲。";
+        }
         if (found != null) tracks.addAll(found);
         if (error != null) failures.add(error);
         searchesRemaining--;
@@ -940,12 +948,50 @@ public class MainActivity extends Activity {
         if (page == Page.SEARCH) renderSearch();
     }
 
+    private void moreSoda() {
+        Soda.Page previous = sodaPage;
+        if (loadingSoda || previous == null || !previous.hasMore()) return;
+        int request = searchRequest;
+        loadingSoda = true;
+        renderSearch();
+        searchWorkers.execute(() -> {
+            try {
+                Soda.Page next = previous.next();
+                onMain(() -> {
+                    if (request != searchRequest || previous != sodaPage) return;
+                    loadingSoda = false;
+                    HashSet<String> seen = new HashSet<>();
+                    for (MusicSources.Track t : tracks) seen.add(t.key());
+                    int before = tracks.size();
+                    for (MusicSources.Track t : next) if (seen.add(t.key())) tracks.add(t);
+                    sodaPage = next;
+                    if (before == tracks.size()) toast("这一页没有新曲目。");
+                    searchHint = tracks.size() + " 条结果" + (searchesRemaining > 0
+                        ? " · 还有 " + searchesRemaining + " 个来源在搜索" : "");
+                    if (page == Page.SEARCH) renderSearch();
+                });
+            } catch (Exception e) {
+                onMain(() -> {
+                    if (request != searchRequest || previous != sodaPage) return;
+                    loadingSoda = false;
+                    if (page == Page.SEARCH) {
+                        renderSearch();
+                        toast("汽水下一页加载失败，请重试。");
+                    }
+                });
+            }
+        });
+    }
+
     private void renderSearch() {
         boolean showDetails = failures.size() > 1;
         boolean dy = !Soda.matches(query) && Douyin.matches(query) && searchesRemaining == 0;
         String status = dy && !tracks.isEmpty() && tracks.get(0).source == MusicSources.Source.DOUYIN
             ? "视频原声 · 仅保存自有或获准下载的内容" : searchHint;
-        if (Soda.matches(query) && !tracks.isEmpty()) status += " · 点歌名在汽水打开，下载前核对权限";
+        if (sodaPage != null && !sodaPage.isEmpty()) status += " · 汽水曲库";
+        if ((Soda.matches(query) || sodaPage != null) && !tracks.isEmpty()
+                && tracks.stream().allMatch(t -> t.source == MusicSources.Source.SODA))
+            status += "\n点歌名在汽水打开，下载前核对权限。";
         if (tracks.stream().anyMatch(t -> t.source == MusicSources.Source.SODA && t.label.contains(" · ")))
             status += "\n汽水全站搜索暂不可用，显示公开歌单和最近打开的匹配项。";
         if (repairJob != null) status = "正在补选「" + repairJob.list.songs.get(repairIndex).title
@@ -992,6 +1038,13 @@ public class MainActivity extends Activity {
             }
             addResultRow(entry);
         }
+        if (sodaPage != null && sodaPage.hasMore()) {
+            LinearLayout actions = row();
+            Button more = button(loadingSoda ? "正在加载…" : "更多汽水音乐结果", false, this::moreSoda);
+            more.setEnabled(!loadingSoda);
+            actions.addView(more, weighted(1));
+            addResultRow(actions);
+        }
         if (dy) {
             LinearLayout actions = row();
             if (tracks.isEmpty()) {
@@ -1015,6 +1068,8 @@ public class MainActivity extends Activity {
     private void showVideo(Uri uri) {
         if (uri == null || !"content".equals(uri.getScheme())) return;
         int request = ++searchRequest;
+        sodaPage = null;
+        loadingSoda = false;
         workers.execute(() -> {
             String display = "";
             try (android.database.Cursor c = getContentResolver().query(uri,
@@ -1039,7 +1094,7 @@ public class MainActivity extends Activity {
     }
 
     private void preview(MusicSources.Track track) {
-        if (track.source == MusicSources.Source.SODA) { openPage(track.page()); return; }
+        if (track.source == MusicSources.Source.SODA) { openSoda(track); return; }
         selected = track;
         playable = null;
         if (preparedAudio != null) { preparedAudio.release(); preparedAudio = null; }
@@ -1087,6 +1142,14 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void openSoda(MusicSources.Track track) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(track.page())).setPackage("com.luna.music"));
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            openPage(track.page());
+        }
+    }
+
     private void checkSodaDownload(MusicSources.Track track) {
         int request = ++previewRequest;
         previewHint = "正在核对汽水下载权限…";
@@ -1103,7 +1166,8 @@ public class MainActivity extends Activity {
                 renderSearch();
                 if (result.isEmpty()) download(track);
                 else new AlertDialog.Builder(this).setTitle(track.title).setMessage(result)
-                    .setPositiveButton("在汽水打开", (d,i) -> openPage(track.page()))
+                    .setPositiveButton("在汽水打开", (d,i) -> openSoda(track))
+                    .setNeutralButton("重新检查", (d,i) -> checkSodaDownload(track))
                     .setNegativeButton("关闭",null).show();
             });
         });

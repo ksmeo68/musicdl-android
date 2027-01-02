@@ -85,16 +85,25 @@ final class Soda {
 
     private static MusicSources.Track track(JSONObject info,boolean limited) {
         if (info==null) return null;
+        JSONObject base=info.optJSONObject("base_info");
+        if(base!=null) {
+            JSONObject related=info.optJSONObject("related_info");
+            return trackFields(base,related==null?null:related.optJSONArray("artist_links"),base.optLong("duration_ms"),limited);
+        }
+        return trackFields(info,info.optJSONArray("artists"),info.optLong("duration"),limited);
+    }
+
+    private static MusicSources.Track trackFields(JSONObject info,JSONArray artists,long durationMs,boolean limited) {
         String id=info.optString("id","");
         String title=Douyin.clean(info.optString("name",""),90);
         if (!NUMBER.matcher(id).matches() || title.isEmpty()) return null;
         List<String> names=new ArrayList<>();
-        JSONArray artists=info.optJSONArray("artists");
+        // Both share pages and directory rows provide an array of named artists.
         if (artists!=null) for(int i=0;i<artists.length() && names.size()<6;i++) {
             JSONObject a=artists.optJSONObject(i);
             if (a!=null && !a.optString("name","").isEmpty()) names.add(Douyin.clean(a.optString("name"),40));
         }
-        long seconds=Math.max(0,Math.min(86400,info.optLong("duration")/1000));
+        long seconds=Math.max(0,Math.min(86400,durationMs/1000));
         return new MusicSources.Track(MusicSources.Source.SODA,id,title,String.join("、",names),
                 (int)seconds,"",limited?PUBLIC:"汽水音乐","");
     }
@@ -118,6 +127,89 @@ final class Soda {
             if (group!=null) collect(group.optJSONArray("data"),out,false);
         }
         return new ArrayList<>(out.values());
+    }
+
+    // Public track directory used by the in-car catalog. No user ID, credentials or playback requests.
+    private static final String DIRECTORY = "https://open.douyin.com/api/luna/v1/platform/search/"
+        + "?aid=765213&app_id=765213&app_name=luna_music_car&version_code=101035&version_name=1.1.35"
+        + "&channel=byd&sdk_aid=753999&caller_name=luna_open_sdk&luna_sdk_version_code=101033"
+        + "&sdk_version_name=1.1.33&sdk_channel=byd&device_platform=android";
+
+    static final class Page extends AbstractList<MusicSources.Track> {
+        private final List<MusicSources.Track> songs;
+        private final String term, searchId, cursor;
+        Page(List<MusicSources.Track> songs,String term,String searchId,String cursor) {
+            this.songs=songs; this.term=term; this.searchId=searchId; this.cursor=cursor;
+        }
+        public int size() { return songs.size(); }
+        public MusicSources.Track get(int index) { return songs.get(index); }
+        boolean hasMore() { return !cursor.isEmpty(); }
+        Page next() throws IOException {
+            if (!hasMore()) throw new IOException("没有更多曲目。");
+            return directory(term,searchId,cursor);
+        }
+    }
+
+    static Page parseDirectory(JSONObject response,String term,String searchId,String cursor) throws IOException {
+        JSONObject data=response.optJSONObject("data");
+        JSONArray groups=data==null?null:data.optJSONArray("result_groups");
+        if(response.optInt("err_no",-1)!=0 || groups==null)
+            throw new IOException("汽水曲库未返回有效结果。");
+        String next="";
+        boolean nonempty=false;
+        for(int i=0;i<groups.length();i++) {
+            JSONObject group=groups.optJSONObject(i);
+            if(group==null) continue;
+            JSONArray rows=group.optJSONArray("data");
+            if(rows==null || rows.length()==0) continue;
+            nonempty=true;
+            String value=group.optString("next_cursor","");
+            if(group.optBoolean("has_more") && value.matches("[1-9][0-9]{0,8}")
+                    && Integer.parseInt(value)>Integer.parseInt(cursor)) next=value;
+        }
+        List<MusicSources.Track> songs=catalog(data);
+        if(nonempty && songs.isEmpty()) throw new IOException("汽水曲库返回的曲目格式已变化。");
+        return new Page(songs,term,searchId,next);
+    }
+
+    private static Page directory(String term,String searchId,String cursor) throws IOException {
+        try {
+            return requestPage(term,searchId,cursor);
+        } catch (UnknownHostException | SocketTimeoutException | SocketException | EOFException transientError) {
+            // Retry a dropped connection once, preserving the query and page boundary.
+            if (Thread.currentThread().isInterrupted()) throw transientError;
+            return requestPage(term,searchId,cursor);
+        }
+    }
+
+    private static Page requestPage(String term,String searchId,String cursor) throws IOException {
+        HttpURLConnection c=(HttpURLConnection)new URL(DIRECTORY).openConnection();
+        try {
+            byte[] body=new JSONObject().put("common_params",new JSONObject().put("user_id",""))
+                .put("q",term).put("search_type","track").put("cursor",cursor)
+                .put("search_method","input").put("search_id",searchId).put("from_search_id","")
+                .put("search_scene","main").put("scene_name","search").toString().getBytes(StandardCharsets.UTF_8);
+            c.setConnectTimeout(6500);
+            c.setReadTimeout(8500);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type","application/json; charset=utf-8");
+            c.setRequestProperty("User-Agent","musicdl-android/1.13.5");
+            c.setFixedLengthStreamingMode(body.length);
+            try(OutputStream output=c.getOutputStream()) { output.write(body); }
+            if(c.getResponseCode()!=200) throw new IOException("汽水曲库暂时不可用。");
+            try(InputStream input=c.getInputStream(); ByteArrayOutputStream bytes=new ByteArrayOutputStream()) {
+                byte[] buf=new byte[16384];
+                for(int n;(n=input.read(buf))!=-1;) {
+                    if(bytes.size()+n>4*1024*1024) throw new IOException("汽水搜索结果过大。");
+                    bytes.write(buf,0,n);
+                }
+                if (bytes.size()==0) throw new EOFException("汽水曲库返回空响应。");
+                return parseDirectory(new JSONObject(bytes.toString("UTF-8")),term,searchId,cursor);
+            }
+        } catch(JSONException e) { throw new IOException("汽水曲库未返回有效结果。",e); }
+        finally { c.disconnect(); }
     }
 
     // Public recommendations, car music and pop. Fetch only when the catalog fails.
@@ -164,13 +256,10 @@ final class Soda {
         String q=normalized(text);
         if (q.isEmpty()) throw new IOException("请输入歌名或歌手。");
         try {
-            String response=MusicSources.read("https://api.qishui.com/luna/search/track?aid=386088&app_name=luna&cursor=0&count=20&q="
-                + URLEncoder.encode(text,"UTF-8"),headers());
-            if (!response.trim().isEmpty()) {
-                List<MusicSources.Track> found=catalog(new JSONObject(response));
-                if(!found.isEmpty()) return found;
-            }
-        } catch (IOException | JSONException ignored) {}
+            return directory(text.trim(),UUID.randomUUID().toString(),"0");
+        } catch (IOException unavailable) {
+            if (Thread.currentThread().isInterrupted()) throw unavailable;
+        }
         Map<String,MusicSources.Track> candidates=new LinkedHashMap<>();
         synchronized(recent) { candidates.putAll(recent); }
         for(MusicSources.Track item:publicTracks()) candidates.putIfAbsent(item.id,item);
@@ -198,7 +287,7 @@ final class Soda {
     static MusicSources.Media file(JSONObject option,MusicSources.Track track) throws IOException {
         if (!track.id.equals(option.optString("track_id"))) throw new IOException("汽水曲目编号不匹配。");
         if ("pay".equals(option.optString("group_download_level")))
-            throw new IOException("汽水标注为付费下载，请在汽水音乐里查看账号权限。");
+            throw new IOException("汽水标注为付费下载。请在汽水音乐内查看账号权限，客户端离线缓存不能直接保存到 MusicDL。");
         if (!"free".equals(option.optString("group_download_level")) || option.optBoolean("encrypt",true)
                 || !option.optBoolean("allow_download") || option.optBoolean("is_preview")) throw new IOException(RESTRICTED);
         String link=option.optString("download_url","");
