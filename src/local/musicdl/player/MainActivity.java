@@ -131,7 +131,8 @@ public class MainActivity extends Activity {
     private volatile int previewRequest;
     private int searchesRemaining;
     private String query = "";
-    private String searchHint = "支持粘贴 B 站视频链接或 BV 号。";
+    private String searchHint = "支持抖音分享文案、B 站视频链接或 BV 号。";
+    private static final int PICK_VIDEO = 23;
     private String previewHint = "";
     private String localError;
     private MusicSources.Track selected;
@@ -870,25 +871,28 @@ public class MainActivity extends Activity {
     }
 
     private void search(String text) {
-        if (text.isEmpty() || (enabled.isEmpty() && extraEnabled.isEmpty())) {
-            note.setText(text.isEmpty() ? "请输入歌名或 B 站链接。" : "至少选择一个搜索来源。");
+        if (text.length() > 8192) { note.setText("分享文字太长，请仅粘贴链接。"); return; }
+        boolean douyin = Douyin.matches(text);
+        boolean isBiliLink = !douyin && MusicSources.isBiliReference(text);
+        if (text.isEmpty() || (!douyin && !isBiliLink && enabled.isEmpty() && extraEnabled.isEmpty())) {
+            note.setText(text.isEmpty() ? "请输入歌名、抖音或 B 站链接。" : "至少选择一个搜索来源。");
             return;
         }
-        if (text.length() > 330) { note.setText("链接或关键词太长。"); return; }
-        SearchHistory.remember(this, text);
+        if (!douyin && text.length() > 330) { note.setText("链接或关键词太长。"); return; }
+        if (!douyin) SearchHistory.remember(this, text);
         recentTerms.removeAllViews();
         query = text;
         int id = ++searchRequest;
         tracks.clear();
         failures.clear();
-        boolean isBiliLink = MusicSources.isBiliReference(text);
-        EnumSet<MusicSources.Source> local = isBiliLink
+        EnumSet<MusicSources.Source> local = douyin ? EnumSet.of(MusicSources.Source.DOUYIN) : isBiliLink
             ? EnumSet.of(MusicSources.Source.BILI) : EnumSet.copyOf(enabled);
         List<DesktopSources.Option> extras = new ArrayList<>();
-        if (!isBiliLink) for (DesktopSources.Option source : extraSources) if (extraEnabled.contains(source.id)) extras.add(source);
+        if (!douyin && !isBiliLink) for (DesktopSources.Option source : extraSources) if (extraEnabled.contains(source.id)) extras.add(source);
         String token = desktopConnected ? desktopToken : "";
         searchesRemaining = local.size() + extras.size();
-        searchHint = "正在搜索…";
+        searchHint = douyin ? "正在定位抖音视频…" : "正在搜索…";
+        if (douyin) previewHint = "";
         renderSearch();
         for (MusicSources.Source source : local) searchWorkers.execute(() -> {
             if (searchRequest != id) return;
@@ -934,7 +938,9 @@ public class MainActivity extends Activity {
 
     private void renderSearch() {
         boolean showDetails = failures.size() > 1;
-        String status = searchHint;
+        boolean dy = Douyin.matches(query) && searchesRemaining == 0;
+        String status = dy && !tracks.isEmpty() && tracks.get(0).source == MusicSources.Source.DOUYIN
+            ? "视频原声 · 仅保存自有或获准下载的内容" : searchHint;
         if (repairJob != null) status = "正在补选「" + repairJob.list.songs.get(repairIndex).title
             + "」· 选好后点下载\n" + status;
         if (showDetails) status += "\n" + failures.size() + " 个来源未返回结果 · 点此查看";
@@ -973,6 +979,50 @@ public class MainActivity extends Activity {
             }
             addResultRow(entry);
         }
+        if (dy) {
+            LinearLayout actions = row();
+            if (tracks.isEmpty()) {
+                try {
+                    String url = Douyin.page(Douyin.reference(query));
+                    actions.addView(button("打开原作品", false, () -> openPage(url)), weighted(1));
+                } catch (java.io.IOException ignored) {}
+            }
+            actions.addView(button("从已保存的视频提取", false, this::pickVideo), weighted(1));
+            addResultRow(actions);
+        }
+    }
+
+    private void pickVideo() {
+        try {
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("video/*")
+                .addCategory(Intent.CATEGORY_OPENABLE), PICK_VIDEO);
+        } catch (RuntimeException e) { toast("未找到视频选择器。"); }
+    }
+
+    private void showVideo(Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme())) return;
+        int request = ++searchRequest;
+        workers.execute(() -> {
+            String display = "";
+            try (android.database.Cursor c = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst() && !c.isNull(0)) display = c.getString(0);
+            } catch (RuntimeException ignored) {}
+            String title = Douyin.clean(display.replaceFirst("[.][a-zA-Z0-9]{2,5}$", ""), 72);
+            String id = java.util.UUID.nameUUIDFromBytes(uri.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+            MusicSources.Track video = new MusicSources.Track(MusicSources.Source.VIDEO, id,
+                title.isEmpty() ? "视频原声" : title, "", 0, "", "本机视频", uri.toString());
+            onMain(() -> {
+                if (request != searchRequest) return;
+                tracks.clear();
+                tracks.add(video);
+                failures.clear();
+                searchesRemaining = 0;
+                searchHint = "本机视频 · 可试听或下载原声到歌单";
+                previewHint = "";
+                if (page == Page.SEARCH) renderSearch();
+            });
+        });
     }
 
     private void preview(MusicSources.Track track) {
@@ -982,12 +1032,16 @@ public class MainActivity extends Activity {
         if (service != null) service.pauseForPreview();
         int request = ++previewRequest;
         String sourceBridge = desktopToken;
-        previewHint = "正在获取试听音频 · " + track.title;
+        previewHint = track.source == MusicSources.Source.DOUYIN
+            ? "正在获取视频并提取原声，长视频需要更多时间和流量…"
+            : "正在获取试听音频 · " + track.title;
         renderSearch();
         workers.execute(() -> {
             try {
                 if (request != previewRequest) return;
-                PreviewAudio audio = PreviewAudio.load(track, getCacheDir(), () -> request != previewRequest, sourceBridge);
+                PreviewAudio audio = track.source == MusicSources.Source.VIDEO
+                    ? PreviewAudio.localVideo(this, track, () -> request != previewRequest)
+                    : PreviewAudio.load(track, getCacheDir(), () -> request != previewRequest, sourceBridge);
                 main.post(() -> {
                     if (dead || request != previewRequest) { audio.release(); return; }
                     if (!visible || service == null) {
@@ -2192,6 +2246,10 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == PICK_VIDEO) {
+            if (resultCode == RESULT_OK && data != null) showVideo(data.getData());
+            return;
+        }
         if (requestCode == IMPORT_LYRICS) {
             PlaybackService.Item target = importingFor;
             importingFor = null;

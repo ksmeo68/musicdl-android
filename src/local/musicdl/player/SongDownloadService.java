@@ -174,6 +174,10 @@ public final class SongDownloadService extends Service {
     }
 
     private PreviewAudio transfer(Task task) throws Exception {
+        if (task.track.source == MusicSources.Source.VIDEO) {
+            task.progress.stage("正在提取本机视频原声…");
+            return PreviewAudio.localVideo(this, task.track, () -> task.cancel);
+        }
         try {
             return PreviewAudio.loadFull(task.track, getCacheDir(), () -> task.cancel, task.token, task.progress);
         } catch (Exception error) {

@@ -16,7 +16,8 @@ final class AudioTransfer {
     private static final Pattern CONTENT_RANGE = Pattern.compile("bytes 0-([0-9]+)/([0-9]+)");
     interface Validation { void check() throws IOException; }
 
-    static void fetch(MusicSources.Media media, File file, BooleanSupplier cancelled, TransferProgress progress, Validation validation)
+    static void fetch(MusicSources.Media media, File file, BooleanSupplier cancelled, TransferProgress progress,
+                      boolean douyin, Validation validation)
             throws IOException {
         IOException last = new IOException("这个来源没有可用的音频链接。");
         long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(85);
@@ -43,7 +44,7 @@ final class AudioTransfer {
             check(cancelled, deadline);
             try {
                 progress.stage("正在连接…");
-                copy(url, media, file, cancelled, deadline, progress);
+                copy(url, media, file, cancelled, deadline, progress, douyin);
                 progress.finishing("正在校验音频…");
                 validation.check();
                 return;
@@ -58,9 +59,9 @@ final class AudioTransfer {
     }
 
     private static void copy(String url, MusicSources.Media media, File file, BooleanSupplier cancelled, long deadline,
-                             TransferProgress progress)
+                             TransferProgress progress, boolean douyin)
             throws IOException {
-        HttpURLConnection conn = MusicSources.connect(url, media.headers);
+        HttpURLConnection conn = douyin ? Douyin.open(url, media.headers, true) : MusicSources.connect(url, media.headers);
         try {
             int status = conn.getResponseCode();
             if (status != HttpURLConnection.HTTP_OK && status != HttpURLConnection.HTTP_PARTIAL)
@@ -73,6 +74,9 @@ final class AudioTransfer {
             if (type != null && (type.startsWith("text/") || type.contains("json")))
                 throw new IOException("来源返回了网页，未提供音频。");
             long written = 0;
+            // A share may point to a multi-hour video. Leave room for extraction and saving.
+            long budget = douyin ? Math.max(0, file.getUsableSpace() - 64L*1024*1024) / 2 : Long.MAX_VALUE;
+            if (expectedBytes > budget) throw new IOException("空间不足以暂存这条视频并提取原声。");
             progress.bytes(0, expectedBytes);
             try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(file)) {
                 byte[] buffer = new byte[64 * 1024];
@@ -81,6 +85,7 @@ final class AudioTransfer {
                     check(cancelled, deadline);
                     out.write(buffer, 0, count);
                     written += count;
+                    if (written > budget) throw new IOException("空间不足以暂存这条视频并提取原声。");
                     progress.bytes(written, expectedBytes);
                 }
             }

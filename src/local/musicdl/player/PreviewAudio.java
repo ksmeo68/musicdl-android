@@ -48,6 +48,11 @@ final class PreviewAudio {
 
     private static PreviewAudio load(MusicSources.Track track, File directory, BooleanSupplier cancelled, String desktopToken,
                                      boolean allowPreview, TransferProgress progress) throws Exception {
+        if (track.source == MusicSources.Source.DOUYIN) {
+            checkCancelled(cancelled);
+            progress.stage("正在获取抖音视频…");
+            return load(MusicSources.resolve(track), directory, cancelled, true, progress, true);
+        }
         if (track.source == MusicSources.Source.KUGOU) {
             checkCancelled(cancelled);
             if (allowPreview) {
@@ -105,6 +110,11 @@ final class PreviewAudio {
     private static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled,
                                      boolean extractAudio, TransferProgress progress)
             throws IOException {
+        return load(media, directory, cancelled, extractAudio, progress, false);
+    }
+
+    private static PreviewAudio load(MusicSources.Media media, File directory, BooleanSupplier cancelled,
+                                     boolean extractAudio, TransferProgress progress, boolean douyin) throws IOException {
         checkCancelled(cancelled);
         if (media.hls) return loadHls(media, directory, cancelled, progress);
         File file = File.createTempFile("musicdl-preview-", media.extension, directory);
@@ -113,7 +123,8 @@ final class PreviewAudio {
         try {
             if (extractAudio) incoming = File.createTempFile("musicdl-stream-", ".mp4", directory);
             File transfer = incoming;
-            AudioTransfer.fetch(media, transfer, cancelled, progress, () -> {
+            AudioTransfer.fetch(media, transfer, cancelled, progress, douyin, () -> {
+                if (douyin) progress.finishing("正在提取视频原声…");
                 if (extractAudio) copyAacTrack(transfer, file, cancelled);
                 validate(file, media);
             });
@@ -193,15 +204,44 @@ final class PreviewAudio {
         } finally { extractor.release(); }
     }
 
+    static PreviewAudio localVideo(android.content.Context context, MusicSources.Track track,
+                                   BooleanSupplier cancelled) throws IOException {
+        android.net.Uri uri = android.net.Uri.parse(track.link);
+        if (!"content".equals(uri.getScheme())) throw new IOException("请重新选择本机视频。");
+        File audio = File.createTempFile("musicdl-preview-", ".m4a", context.getCacheDir());
+        boolean keep = false;
+        try {
+            MusicSources.Media media = new MusicSources.Media(java.util.Collections.emptyList(),
+                java.util.Collections.emptyMap(), "audio/mp4", ".m4a", 0);
+            copyAacTrack(null, audio, cancelled, context, uri);
+            validate(audio, media);
+            keep = true;
+            return new PreviewAudio(audio, media);
+        } finally { if (!keep) audio.delete(); }
+    }
+
     private static void copyAacTrack(File video, File audio, BooleanSupplier cancelled) throws IOException {
+        copyAacTrack(video, audio, cancelled, null, null);
+    }
+
+    private static void copyAacTrack(File video, File audio, BooleanSupplier cancelled,
+                                     android.content.Context context, android.net.Uri uri) throws IOException {
+        checkCancelled(cancelled);
         MediaExtractor extractor = new MediaExtractor();
         try {
-            extractor.setDataSource(video.getAbsolutePath());
+            if (uri == null) extractor.setDataSource(video.getAbsolutePath());
+            else extractor.setDataSource(context, uri, null);
             for (int i = 0; i < extractor.getTrackCount(); i++) {
                 MediaFormat format = extractor.getTrackFormat(i);
                 if (!"audio/mp4a-latm".equals(format.getString(MediaFormat.KEY_MIME))) continue;
                 extractor.selectTrack(i);
-                if (extractor.getSampleTime() >= 0) {
+                // MP4 edit lists can put the encoder's priming packet before time zero.
+                // A negative timestamp alone is not end-of-stream.
+                while (extractor.getSampleTrackIndex() == i && extractor.getSampleTime() < 0) {
+                    checkCancelled(cancelled);
+                    if (!extractor.advance()) break;
+                }
+                if (extractor.getSampleTrackIndex() == i && extractor.getSampleTime() >= 0) {
                     writeAacSamples(extractor, format, audio, cancelled);
                     return;
                 }
@@ -224,10 +264,10 @@ final class PreviewAudio {
             do {
                 checkCancelled(cancelled);
                 long size = extractor.getSampleSize();
-                if (size <= 0 || size > buffer.capacity()) throw new IOException("B 站音轨包含无法读取的音频帧。");
+                if (size <= 0 || size > buffer.capacity()) throw new IOException("音轨包含无法读取的音频帧。");
                 buffer.clear();
                 int written = extractor.readSampleData(buffer, 0);
-                if (written != size) throw new IOException("B 站音轨传输不完整。");
+                if (written != size) throw new IOException("音轨传输不完整。");
                 int flags = extractor.getSampleFlags();
                 if ((flags & MediaExtractor.SAMPLE_FLAG_ENCRYPTED) != 0)
                     throw new IOException("这条音轨受保护，无法保存。");
